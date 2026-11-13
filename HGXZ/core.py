@@ -87,6 +87,81 @@ def parse_category_panel(source: str) -> tuple[list[int], int | None]:
     return result, total
 
 
+def parse_category_cards(source: str, category: str) -> list[Album]:
+    """从分类列表页的卡片里一次性解析出专辑概要。
+
+    站点把标题、简介、集数、评分、封面直链都渲染在列表卡片上，
+    因此发现阶段完全不必逐部去抓详情页——那一步每部要 8-12 秒，
+    1560 部就是八小时。列表页 39 页只要几分钟。
+    """
+    albums: list[Album] = []
+    for segment in source.split('class="hg-drama-card"')[1:]:
+        block = segment[:2000]
+        href = re.search(r'href="/(?:video|detail)/(\d+)/"', block)
+        if not href:
+            continue
+        album_id = int(href.group(1))
+        title_match = re.search(r'class="hg-drama-card__title"><a[^>]*>(.*?)</a>', block, re.S)
+        title = unescape(title_match.group(1)).strip() if title_match else ''
+        if not title:
+            alt = re.search(r'alt="([^"]*)"', block)
+            title = unescape(alt.group(1)).strip() if alt else ''
+        plot_match = re.search(r'class="hg-drama-card__desc">(.*?)</p>', block, re.S)
+        plot = unescape(re.sub(r'<[^>]+>', '', plot_match.group(1))).strip() if plot_match else ''
+        plot = re.sub(r'^剧情简介[:：]\s*', '', plot)
+        ep_match = re.search(r'card__episode">([^<]*)<', block)
+        episode_label = unescape(ep_match.group(1)).strip() if ep_match else ''
+        score_match = re.search(r'card__score">([^<]*)<', block)
+        score = 0.0
+        if score_match:
+            score_text = re.search(r'[\d.]+', score_match.group(1))
+            if score_text:
+                try:
+                    score = float(score_text.group(0))
+                except ValueError:
+                    score = 0.0
+        cover = signed_cover_url(block)
+        numbers = [int(x) for x in re.findall(r'(?:更新至|全)\s*(\d+)\s*集', episode_label)]
+        episode_count = max(numbers, default=1)
+        ended = bool(re.search(r'全\s*\d+\s*集|已完结|完结', episode_label))
+        tags_match = re.search(r'sr-only">《[^》]*》([^<]*)<', block)
+        tags = [t.strip() for t in re.split(r'[,，\s]+', tags_match.group(1)) if t.strip()]
+        year_match = re.search(r'/upload[^/]*/[^/]*/(20\d{2})\d{4}/', cover) or re.search(r'/(20\d{2})\d{4}/', cover)
+        year = int(year_match.group(1)) if year_match else 0
+        albums.append(Album(album_id, category, title or f'huangguo-{album_id}', plot,
+                            year, tags, episode_count, ended, cover, score))
+    return albums
+
+
+def scan_category_pages(fetch, category: dict, max_pages: int = 100,
+                        on_page=None) -> list[Album]:
+    """逐页抓分类列表并解析卡片，遇到空页或重复页即停。
+
+    ``fetch(path) -> html`` 由调用方提供，便于复用现有重试/代理逻辑。
+    """
+    collected: list[Album] = []
+    seen: set[int] = set()
+    total: int | None = None
+    page = 1
+    while page <= max_pages:
+        path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
+        html = fetch(path)
+        cards = parse_category_cards(html, category['name'])
+        fresh = [c for c in cards if c.id not in seen]
+        if not fresh:
+            break
+        for card in fresh:
+            seen.add(card.id)
+            collected.append(card)
+        if on_page:
+            on_page(page, len(collected))
+        if total is not None and len(collected) >= total:
+            break
+        total = total or None
+        page += 1
+    return collected
+
+
 def _meta(source: str, key: str, attr: str = 'name') -> str:
     pattern = rf'<meta[^>]+{attr}=["\']{re.escape(key)}["\'][^>]+content=["\']([^"\']*)["\']'
     match = re.search(pattern, source, re.I)

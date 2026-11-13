@@ -12,9 +12,9 @@ import threading
 import time
 import re
 
-from .core import (Episode, build_episode_filename, parse_category_panel,
-                   parse_detail_html, sanitize_filename, write_episode_nfo,
-                   write_tvshow_nfo)
+from .core import (Album, Episode, build_episode_filename, parse_category_panel,
+                   parse_detail_html, sanitize_filename, scan_category_pages,
+                   write_episode_nfo, write_tvshow_nfo)
 from .download import download_hls, probe_media, validate_media
 from .cover import valid_cover, write_cover
 from .site import HuangguoClient
@@ -205,9 +205,11 @@ class Archiver:
     def sync_album(self, album_id: int, category: dict, *,
                    metadata_only: bool = False,
                    max_episodes: int | None = None,
-                   force: bool = False) -> dict:
-        html = self.client.get_text(f'/video/{album_id}/')
-        album = parse_detail_html(album_id, category['name'], html)
+                   force: bool = False,
+                   album: Album | None = None) -> dict:
+        if album is None:
+            html = self.client.get_text(f'/video/{album_id}/')
+            album = parse_detail_html(album_id, category['name'], html)
         cat_match = next((c for c in self.config['site']['categories'] if c['name'] == album.category), None)
         if cat_match:
             category = cat_match
@@ -347,16 +349,39 @@ class Archiver:
         force = bool(only_id)
         if only_id:
             found = [(only_id, self.config['site']['categories'][0])]
+            cards: dict[int, Album] = {}
         else:
-            found = self.discover()
+            # 列表页的卡片已经带齐标题/集数/评分/封面，直接拿来做发现，
+            # 不必逐部抓详情页（每部要 8-12 秒，几千部就是几小时）。
+            cards = {}
+            for category in self.config['site']['categories']:
+                try:
+                    parsed = scan_category_pages(
+                        self.client.get_text, category,
+                        max_pages=self.MAX_CATEGORY_PAGES)
+                except Exception as exc:
+                    LOG.warning('category=%s scan failed: %s', category['name'], exc)
+                    continue
+                LOG.info('category=%s discovered=%d', category['name'], len(parsed))
+                for album in parsed:
+                    cards.setdefault(album.id, album)
+            found = [(album.id, self._category_for(album)) for album in cards.values()]
         if max_albums:
             found = found[:max_albums]
         results = []
         failures = 0
         skipped_complete = 0
+        skipped_known = 0
         for album_id, category in found:
             if not force and self._complete_and_fresh(album_id):
                 skipped_complete += 1
+                continue
+            # 未订阅的专辑只发现：库里已有且集数没变，就不必再动。
+            # 这一条是同步提速的关键——存量不需要每轮重新落库。
+            if (not force and subscribed_only
+                    and not self.state.is_subscribed(album_id)
+                    and self._unchanged_known(album_id, cards.get(album_id))):
+                skipped_known += 1
                 continue
             # 只有订阅中的专辑才自动下载；其余仅更新元数据（发现新剧）。
             # 手动指定 only_id 时一律下载——那是用户明确点了「下载」。
@@ -366,7 +391,8 @@ class Archiver:
             try:
                 result = self.sync_album(
                     album_id, category, metadata_only=ep_meta_only,
-                    max_episodes=max_episodes, force=force)
+                    max_episodes=max_episodes, force=force,
+                    album=cards.get(album_id))
                 results.append(result)
                 if result.get('failed_episodes'):
                     failures += 1
@@ -374,9 +400,26 @@ class Archiver:
                 failures += 1
                 LOG.exception('sync album %s failed: %s', album_id, exc)
         episodes_done = sum(r.get('episodes_done', 0) for r in results)
-        LOG.info('sync finished synced=%d failures=%d skipped=%d episodes=%d',
-                 len(results), failures, skipped_complete, episodes_done)
+        LOG.info('sync finished synced=%d failures=%d skipped=%d unchanged=%d episodes=%d',
+                 len(results), failures, skipped_complete, skipped_known, episodes_done)
         return results, failures
+
+    def _category_for(self, album: Album) -> dict:
+        for category in self.config['site']['categories']:
+            if category['name'] == album.category:
+                return category
+        return self.config['site']['categories'][0]
+
+    def _unchanged_known(self, album_id: int, card: Album | None) -> bool:
+        """列表页的集数与库里一致时，判定这部剧本轮无需再处理。"""
+        if card is None:
+            return False
+        row = self.state.album_row(album_id)
+        if row is None:
+            return False
+        return (int(row['episode_count']) == card.episode_count
+                and bool(row['ended']) == card.ended
+                and bool(row['title']) == bool(card.title))
 
 
 def load_config(path: Path) -> dict:
