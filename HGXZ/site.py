@@ -10,6 +10,7 @@ import random
 import time
 
 from .edge_crypto import EdgeChannel
+from .core import signed_cover_url
 
 
 LOG = logging.getLogger(__name__)
@@ -224,10 +225,15 @@ class HuangguoClient:
         return headers
 
     def cover_url(self, album_id: int) -> str:
-        body = json.dumps({'items': [{'type': 'video', 'id': int(album_id)}]},
-                          ensure_ascii=False).encode()
-        raw = self._edge_call('public', 'POST', '/api/media/covers',
-                              body=body, content_type='application/json')
-        payload = json.loads(raw)
-        covers = (payload.get('data') or {}).get('covers') or {}
-        return (covers.get(f'video:{int(album_id)}') or '').strip()
+        """取封面地址：优先用详情页里的签名 CDN 直链。
+
+        ``POST /api/media/covers`` 现在恒返回 400（{"error":"请求无法处理"}），
+        该接口已经不可用，因此退回详情页解析出来的 pic.drleao.cn 签名链。
+        封面内容是 AES-128-CBC 加密的 JPEG，由 cover.write_cover 解密。
+        """
+        try:
+            html = self.get_text(f'/video/{int(album_id)}/')
+        except Exception as error:
+            LOG.warning('album=%s cover detail fetch failed: %s', album_id, error)
+            return ''
+        return signed_cover_url(html)

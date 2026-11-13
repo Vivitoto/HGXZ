@@ -95,6 +95,24 @@ def _meta(source: str, key: str, attr: str = 'name') -> str:
     return unescape(match.group(1)).strip() if match else ''
 
 
+_COVER_HOST_HINT = re.compile(r'data-src=["\'](https?://[^"\']+\.(?:jpe?g|png|webp)[^"\']*)["\']', re.I)
+
+
+def signed_cover_url(source: str) -> str:
+    """详情页里带签名的封面直链。
+
+    站点把封面挂在 CDN 上（pic.drleao.cn），URL 带 auth_key 时效签名，
+    写在首屏卡片的 <img data-src> 上。og:image 走的是另一个已失效的域名，
+    因此优先用这个。
+    """
+    for url in _COVER_HOST_HINT.findall(source):
+        candidate = unescape(url).strip()
+        if 'cover-placeholder' in candidate or '/static/' in candidate:
+            continue
+        return candidate
+    return ''
+
+
 def parse_detail_html(album_id: int, category: str, source: str) -> Album:
     # Capture the attribute up to its matching quote: the payload may be
     # HTML-escaped (&quot;) or contain raw quotes of the other kind.
@@ -111,7 +129,9 @@ def parse_detail_html(album_id: int, category: str, source: str) -> Album:
         raw_title = re.search(r'<title[^>]*>(.*?)</title>', source, re.I | re.S)
         title = unescape(raw_title.group(1)).split(' - ')[0].strip() if raw_title else ''
     plot = _meta(source, 'description') or str(history.get('desc') or '')
-    cover = _meta(source, 'og:image', 'property')
+    # og:image 指向 expose.eisees.com，该域名已连不通（直连超时）；
+    # 详情页 <img data-src> 上的 pic.drleao.cn 签名链才是活的封面源。
+    cover = signed_cover_url(source) or _meta(source, 'og:image', 'property')
     # A real detail page always carries at least one of these structures. When
     # none is present the response is an anti-bot challenge or an error page,
     # and parsing it would fabricate an album titled "huangguo-<id>".
