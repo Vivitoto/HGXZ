@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import time
+from urllib.error import HTTPError
 
 LOG = logging.getLogger('HGXZ')
 
@@ -163,7 +164,12 @@ def scan_category_pages(fetch, category: dict, max_pages: int = 100,
         if not html:
             if page == 1:
                 raise RuntimeError(f'{category["name"]} 首页抓取失败: {last_error}')
-            LOG.warning('category=%s page=%d failed, stopping: %s', category['name'], page, last_error)
+            # 404 是站点「没有这一页」的正常信号，不是故障。
+            code = getattr(last_error, 'code', None)
+            if code == 404:
+                LOG.info('category=%s page=%d 不存在，该分类已抓完', category['name'], page)
+            else:
+                LOG.warning('category=%s page=%d failed, stopping: %s', category['name'], page, last_error)
             break
         cards = parse_category_cards(html, category['name'])
         fresh = [c for c in cards if c.id not in seen]
