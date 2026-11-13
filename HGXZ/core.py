@@ -22,6 +22,7 @@ class Album:
     episode_count: int
     ended: bool
     cover_url: str
+    score: float = 0.0
 
 
 @dataclass
@@ -145,11 +146,16 @@ def parse_detail_html(album_id: int, category: str, source: str) -> Album:
         numbers = [int(x) for x in re.findall(r'(?:更新至|全)\s*(\d+)\s*集', episode_label)]
     episode_count = max(numbers, default=1)
     ended = bool(re.search(r'全\s*\d+\s*集|已完结|完结', episode_label))
-    year_match = re.search(r'/upload/(20\d{2})\d{4}/', cover)
+    # 封面路径形如 /upload_01/xiao/20260929/xxx.jpeg，日期在倒数第二段。
+    year_match = re.search(r'/upload[^/]*/[^/]*/(20\d{2})\d{4}/', cover) or re.search(r'/(20\d{2})\d{4}/', cover)
     year = int(year_match.group(1)) if year_match else 0
     actual_category = str(history.get('cat') or category).strip()
+    try:
+        score = float(str(history.get('score') or 0).strip())
+    except ValueError:
+        score = 0.0
     return Album(album_id, actual_category, title or f'huangguo-{album_id}', plot,
-                 year, tags, episode_count, ended, cover)
+                 year, tags, episode_count, ended, cover, score)
 
 
 def _write_xml(path: Path, root: Element) -> None:
@@ -178,10 +184,15 @@ def write_tvshow_nfo(path: Path, album: Album) -> None:
     if album.year:
         _sub(root, 'year', album.year)
     _sub(root, 'status', 'Ended' if album.ended else 'Continuing')
+    if album.score:
+        rating = SubElement(root, 'rating', {'max': '10', 'default': 'true'})
+        _sub(rating, 'value', album.score)
+        _sub(rating, 'votes', 1)
     _sub(root, 'genre', album.category)
     for tag in album.tags:
         _sub(root, 'genre', tag)
     _sub(root, 'studio', '黄果短剧')
+    _sub(root, 'thumb', 'poster.jpg')
     uid = SubElement(root, 'uniqueid', {'type': 'huangguoai', 'default': 'true'})
     uid.text = str(album.id)
     _write_xml(path, root)

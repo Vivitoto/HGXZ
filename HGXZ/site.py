@@ -234,6 +234,16 @@ class HuangguoClient:
         try:
             html = self.get_text(f'/video/{int(album_id)}/')
         except Exception as error:
-            LOG.warning('album=%s cover detail fetch failed: %s', album_id, error)
-            return ''
+            # 站点 TLS 抖动频繁，封面是可选元数据，多试几次再放弃。
+            html = ''
+            for attempt in range(3):
+                time.sleep(1.5 * (attempt + 1))
+                try:
+                    html = self.get_text(f'/video/{int(album_id)}/')
+                    break
+                except Exception as retry_error:
+                    error = retry_error
+            if not html:
+                LOG.warning('album=%s cover detail fetch failed: %s', album_id, error)
+                return ''
         return signed_cover_url(html)
