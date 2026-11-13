@@ -33,6 +33,10 @@ class HuangguoClient:
         self.last_request = 0.0
         self.user_agent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36'
         self._backup_requests = 0
+        # 连续成功次数达到阈值后锁定当前站点，避免主站/备用站来回切换。
+        self._streak = 0
+        self._base_stable = False
+        self._STABLE_STREAK = 3
         self._edge = EdgeChannel(self._edge_transport)
         # 显式 opener：容器里常驻代理时，urlopen 的全局默认 opener 不一定吃到环境变量，
         # 这里按环境代理构造一次，失败退化为直连。
@@ -52,6 +56,10 @@ class HuangguoClient:
         if is_absolute:
             return [None]
         backups = [url for url in self.base_urls if url != self.base_url][:self.MAX_BACKUP_CANDIDATES]
+        if self._base_stable:
+            # 当前站点连续成功过，就只用它。频繁在主站/备用站之间来回切，
+            # 每次都要重新 TLS 握手，反而把整轮同步拖成龟速。
+            return [self.base_url]
         candidates = [self.base_url, *backups]
         if self.base_url != self.base_urls[0]:
             # After a failover, probe the primary host now and then so a
@@ -84,9 +92,17 @@ class HuangguoClient:
                             LOG.warning('site base URL switched to: %s', candidate)
                             self.base_url = candidate
                             self._backup_requests = 0
+                            self._streak = 0
+                            self._base_stable = False
+                        else:
+                            self._streak += 1
+                            if self._streak >= self._STABLE_STREAK:
+                                self._base_stable = True
                         return body
                     except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
                         last_error = error
+                        self._streak = 0
+                        self._base_stable = False
                         if attempt == 0:
                             time.sleep(0.6)
                             continue
