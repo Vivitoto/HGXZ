@@ -18,6 +18,7 @@ LOG = logging.getLogger('HGXZ')
 STATIC_DIR = Path(__file__).parent / 'static'
 
 _state_db: StateDB | None = None
+_cover_cache_dir: Path | None = None
 _log_buffer: LogBuffer | None = None
 _archiver_ref: list = []
 _sync_status: dict = {'running': False, 'last_sync': None, 'last_error': None}
@@ -50,10 +51,12 @@ def mark_sync_finished() -> None:
 
 
 def set_shared_state(state: StateDB, log_buf: LogBuffer, archiver_holder: list) -> None:
-    global _state_db, _log_buffer, _archiver_ref
+    global _state_db, _log_buffer, _archiver_ref, _cover_cache_dir
     _state_db = state
     _log_buffer = log_buf
     _archiver_ref = archiver_holder
+    archiver = archiver_holder[0] if archiver_holder else None
+    _cover_cache_dir = getattr(archiver, 'cover_cache', None) if archiver else None
 
 
 @asynccontextmanager
@@ -102,20 +105,30 @@ def create_app() -> FastAPI:
 
     @app.get('/api/albums/{album_id}/poster')
     async def album_poster(album_id: int):
-        """Serve the scraped poster so the library list can show real covers."""
+        """Serve the poster for the library list.
+
+        已下载的专辑用媒体库里的 poster.jpg；只发现没下载的，回落到
+        state 目录下的封面缓存，这样没订阅的剧在列表里也有图。
+        """
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         row = _state_db.album_row(album_id)
-        if not row or not row['directory']:
+        if not row:
             return JSONResponse({'error': 'not found'}, 404)
-        poster = Path(row['directory']) / 'poster.jpg'
-        try:
-            if not poster.is_file() or poster.stat().st_size == 0:
-                return JSONResponse({'error': 'not found'}, 404)
-        except OSError:
-            return JSONResponse({'error': 'not found'}, 404)
-        return FileResponse(poster, media_type='image/jpeg',
-                            headers={'Cache-Control': 'max-age=3600'})
+        candidates = []
+        directory = row['directory'] if row['directory'] else ''
+        if directory:
+            candidates.append(Path(directory) / 'poster.jpg')
+        if _cover_cache_dir:
+            candidates.append(_cover_cache_dir / f'{album_id}.jpg')
+        for poster in candidates:
+            try:
+                if poster.is_file() and poster.stat().st_size > 0:
+                    return FileResponse(poster, media_type='image/jpeg',
+                                        headers={'Cache-Control': 'max-age=3600'})
+            except OSError:
+                continue
+        return JSONResponse({'error': 'not found'}, 404)
 
     def _start_background(name: str, work):
         """Run a blocking job once, refusing to start while another is active."""

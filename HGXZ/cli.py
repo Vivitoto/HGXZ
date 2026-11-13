@@ -44,6 +44,14 @@ class Archiver:
         self.recheck_days = float(config['download'].get('recheck_days', 7))
         self.failure_cooldown_hours = float(config['download'].get('failure_cooldown_hours', 24))
         self.episode_timeout = float(config['download'].get('episode_timeout', 1800))
+        # 已发现但没下载的剧，书签图集中放这里，供 WebUI 列表显示；
+        # 不再往媒体库里塞空目录。
+        cache_dir = config.get('state', {}).get('cover_cache')
+        if cache_dir:
+            self.cover_cache = Path(cache_dir)
+        else:
+            self.cover_cache = Path(config['state']['database']).parent / 'covers'
+        self.cover_cache.mkdir(parents=True, exist_ok=True)
 
     def close(self):
         self.state.close()
@@ -142,6 +150,33 @@ class Archiver:
                 LOG.warning('album=%s cover via %s failed: %s (skipping this source for the rest of the run)',
                             album.id, source, exc)
 
+    def _cache_preview_cover(self, album) -> None:
+        """未下载的专辑只把封面存进缓存目录，供 WebUI 列表预览。
+
+        媒体库保持干净：没人订阅的剧不该在 Emby 里生成任何文件。
+        """
+        poster = self.cover_cache / f'{album.id}.jpg'
+        if valid_cover(poster):
+            return
+        if 'preview' in self._cover_dead:
+            return
+        url = album.cover_url
+        if not url:
+            try:
+                url = self.client.cover_url(album.id)
+            except Exception as exc:
+                self._cover_dead.add('preview')
+                LOG.warning('album=%s preview cover skipped: %s', album.id, exc)
+                return
+        if not url:
+            return
+        try:
+            write_cover(self.client.get_bytes(url), poster)
+        except Exception as exc:
+            self._cover_dead.add('preview')
+            LOG.warning('album=%s preview cover failed: %s (skipping for the rest of the run)',
+                        album.id, exc)
+
     def _recorded_video_path(self, album_id: int, number: int) -> Path | None:
         """Path the episode was actually downloaded to, if it still exists."""
         row = self.state.episode_row(album_id, number)
@@ -181,6 +216,15 @@ class Archiver:
             # （如「AI成人短剧」）不一致。按发现上下文归类，不因此丢弃专辑。
             LOG.debug('album=%s category label %r differs from config %r; using config bucket',
                       album.id, album.category, category['name'])
+        if metadata_only:
+            # 只发现：信息进库，媒体库一个文件都不碰。
+            # 没下载的剧在 Emby 里就是一堆 0 集的空目录，没有任何意义；
+            # WebUI 仍然能看到标题、集数、分类，想看的再点订阅。
+            self.state.upsert_album(album.id, album.category, album.title,
+                                    album.episode_count, album.ended, '')
+            self._cache_preview_cover(album)
+            return {'album': asdict(album), 'directory': '',
+                    'episodes_done': 0, 'metadata_only': True}
         album_dir = self._album_dir(album, category)
         self.state.upsert_album(album.id, album.category, album.title,
                                 album.episode_count, album.ended,

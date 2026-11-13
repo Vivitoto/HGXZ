@@ -187,6 +187,23 @@ class StateDB:
         with self._lock:
             return [dict(row) for row in self.conn.execute(query, params)]
 
+    def clear_missing_directories(self) -> int:
+        """把指向已不存在目录的 directory 字段清空。
+
+        清理空剧集目录后，库里还留着旧路径会让 WebUI 去找不存在的海报。
+        """
+        cleared = 0
+        with self._lock:
+            rows = self.conn.execute(
+                'SELECT id, directory FROM albums WHERE directory != ""').fetchall()
+            for row in rows:
+                if not Path(row['directory']).is_dir():
+                    self.conn.execute(
+                        'UPDATE albums SET directory = "" WHERE id = ?', (row['id'],))
+                    cleared += 1
+            self.conn.commit()
+        return cleared
+
     def album_with_episodes(self, album_id: int) -> dict | None:
         with self._lock:
             album = self.album_row(album_id)
