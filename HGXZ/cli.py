@@ -161,11 +161,10 @@ class Archiver:
         if cat_match:
             category = cat_match
         elif album.category != category['name']:
-            LOG.warning('skip album=%s expected=%s actual=%s',
-                        album.id, category['name'], album.category)
-            return {'album_id': album.id, 'skipped': True,
-                    'expected_category': category['name'],
-                    'actual_category': album.category}
+            # 站点详情页的 cat 字段是泛化名（如「短剧」），与配置里的分类目录名
+            # （如「AI成人短剧」）不一致。按发现上下文归类，不因此丢弃专辑。
+            LOG.debug('album=%s category label %r differs from config %r; using config bucket',
+                      album.id, album.category, category['name'])
         album_dir = self._album_dir(album, category)
         self.state.upsert_album(album.id, album.category, album.title,
                                 album.episode_count, album.ended,

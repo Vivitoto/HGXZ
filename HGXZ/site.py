@@ -44,17 +44,22 @@ class HuangguoClient:
         if wait > 0:
             time.sleep(wait + random.uniform(0, min(0.25, self.request_interval / 4)))
 
+    # 备用站点最多试这么多个：8 个候选串行尝试，每个超时一次就是好几分钟，
+    # 足以让整轮同步看起来像卡死。主站探活成功就会重置回 0。
+    MAX_BACKUP_CANDIDATES = 2
+
     def _candidates(self, is_absolute: bool) -> list[str | None]:
         if is_absolute:
             return [None]
-        candidates = [self.base_url, *[url for url in self.base_urls if url != self.base_url]]
+        backups = [url for url in self.base_urls if url != self.base_url][:self.MAX_BACKUP_CANDIDATES]
+        candidates = [self.base_url, *backups]
         if self.base_url != self.base_urls[0]:
             # After a failover, probe the primary host now and then so a
             # transient outage does not pin us to a backup forever.
             self._backup_requests += 1
             if self._backup_requests >= 20:
                 self._backup_requests = 0
-                candidates = [self.base_urls[0], self.base_url, *[url for url in self.base_urls if url not in (self.base_urls[0], self.base_url)]]
+                candidates = [self.base_urls[0], self.base_url, *backups]
         return candidates
 
     def _request(self, method: str, path: str, *, data: bytes | None = None, headers: dict | None = None) -> bytes:
@@ -70,7 +75,7 @@ class HuangguoClient:
                 request_headers.update(headers or {})
                 req = Request(url, method=method, data=data, headers=request_headers)
                 try:
-                    with urlopen(req, timeout=self.timeout) as response:
+                    with self._opener.open(req, timeout=self.timeout) as response:
                         body = response.read()
                     if candidate and candidate != self.base_url:
                         LOG.warning('site base URL switched to: %s', candidate)
