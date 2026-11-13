@@ -55,7 +55,14 @@ class Archiver:
             known_total: int | None = None
             while page <= self.MAX_CATEGORY_PAGES:
                 path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
-                html = self.client.get_text(path)
+                try:
+                    html = self.client.get_text(path)
+                except Exception as exc:
+                    # 单页抓取失败不该让整个分类（乃至整轮同步）颗粒无收：
+                    # 已经拿到的结果照样入库，下一页继续试。
+                    LOG.warning('category=%s page=%d fetch failed, stopping this category: %s',
+                                category['name'], page, exc)
+                    break
                 ids, page_total = parse_category_panel(html)
                 if page_total is not None:
                     known_total = page_total

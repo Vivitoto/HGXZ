@@ -68,28 +68,34 @@ class HuangguoClient:
         candidates = self._candidates(is_absolute)
         last_error: Exception | None = None
         try:
+            # 容器到站点的 TLS 握手会间歇性断开，同一个候选域名重试往往立刻就能成功，
+            # 因此每个候选给两次机会，避免一次抖动就把整轮同步判死。
             for index, candidate in enumerate(candidates):
                 url = path if is_absolute else candidate + path
                 referer = self.base_url + '/' if is_absolute else candidate + '/'
                 request_headers = {'User-Agent': self.user_agent, 'Referer': referer}
                 request_headers.update(headers or {})
-                req = Request(url, method=method, data=data, headers=request_headers)
-                try:
-                    with self._opener.open(req, timeout=self.timeout) as response:
-                        body = response.read()
-                    if candidate and candidate != self.base_url:
-                        LOG.warning('site base URL switched to: %s', candidate)
-                        self.base_url = candidate
-                        self._backup_requests = 0
-                    return body
-                except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
-                    last_error = error
-                    if is_absolute or index == len(candidates) - 1:
-                        raise
-                    LOG.warning('site request failed via %s; trying backup: %s', candidate, error)
-            raise last_error or RuntimeError('site request failed')
+                for attempt in range(2):
+                    req = Request(url, method=method, data=data, headers=request_headers)
+                    try:
+                        with self._opener.open(req, timeout=self.timeout) as response:
+                            body = response.read()
+                        if candidate and candidate != self.base_url:
+                            LOG.warning('site base URL switched to: %s', candidate)
+                            self.base_url = candidate
+                            self._backup_requests = 0
+                        return body
+                    except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
+                        last_error = error
+                        if attempt == 0:
+                            time.sleep(0.6)
+                            continue
+                        if is_absolute or index == len(candidates) - 1:
+                            raise
+                        LOG.warning('site request failed via %s; trying backup: %s', candidate, error)
         finally:
             self.last_request = time.monotonic()
+        raise last_error or RuntimeError('site request failed')
 
     def get_text(self, path: str) -> str:
         return self._request('GET', path).decode('utf-8', errors='replace')
