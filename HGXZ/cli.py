@@ -28,6 +28,8 @@ class Archiver:
 
     def __init__(self, config: dict):
         self.config = config
+        # 本轮已经确认拿不到封面的来源，后续专辑不再重复尝试。
+        self._cover_dead: set[str] = set()
         site = config['site']
         self.client = HuangguoClient(
             site['base_url'],
@@ -121,7 +123,13 @@ class Archiver:
         # Two independent sources: the API returns an AES-encrypted image,
         # the og:image fallback is usually plain. A failure in one must not
         # prevent trying the other.
+        #
+        # 站点当前的封面接口恒返回 400，og:image 也拿不到密文，两个来源都
+        # 必然失败。每部专辑白等两次超时会把整轮同步拖慢几十秒，因此记住
+        # 失败过的来源，本轮后续直接跳过。
         for source, url in (('api', None), ('og:image', album.cover_url)):
+            if source in self._cover_dead:
+                continue
             try:
                 if source == 'api':
                     url = self.client.cover_url(album.id)
@@ -130,7 +138,8 @@ class Archiver:
                 write_cover(self.client.get_bytes(url), poster)
                 return
             except Exception as exc:
-                LOG.warning('album=%s cover via %s failed: %s',
+                self._cover_dead.add(source)
+                LOG.warning('album=%s cover via %s failed: %s (skipping this source for the rest of the run)',
                             album.id, source, exc)
 
     def _recorded_video_path(self, album_id: int, number: int) -> Path | None:
