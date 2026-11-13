@@ -6,7 +6,11 @@ from io import BytesIO
 from pathlib import Path
 from xml.etree.ElementTree import Element, SubElement, ElementTree, indent
 import json
+import logging
 import re
+import time
+
+LOG = logging.getLogger('HGXZ')
 
 ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[huangguo-(\d+)\]$')
 
@@ -145,7 +149,22 @@ def scan_category_pages(fetch, category: dict, max_pages: int = 100,
     page = 1
     while page <= max_pages:
         path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
-        html = fetch(path)
+        # 站点 TLS 抖动很频繁，单页失败率不低；一页失败就放弃整个分类
+        # 会让整轮同步看起来「什么都没发现」，所以每页重试几次。
+        html = ''
+        last_error: Exception | None = None
+        for attempt in range(4):
+            try:
+                html = fetch(path)
+                break
+            except Exception as exc:
+                last_error = exc
+                time.sleep(1.2 * (attempt + 1))
+        if not html:
+            if page == 1:
+                raise RuntimeError(f'{category["name"]} 首页抓取失败: {last_error}')
+            LOG.warning('category=%s page=%d failed, stopping: %s', category['name'], page, last_error)
+            break
         cards = parse_category_cards(html, category['name'])
         fresh = [c for c in cards if c.id not in seen]
         if not fresh:
