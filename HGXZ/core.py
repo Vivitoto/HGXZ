@@ -328,3 +328,19 @@ def write_episode_nfo(path: Path, album: Album, episode: Episode) -> None:
     uid = SubElement(root, 'uniqueid', {'type': 'huangguoai', 'default': 'true'})
     uid.text = f'{album.id}-{episode.number}'
     _write_xml(path, root)
+
+
+def cover_relative_path(source: str) -> str:
+    """从 data-history 里取本剧封面的相对路径（不带签名）。
+
+    站点把它作为权威标识：``/upload_01/xiao/20260929/xxx.jpeg``。
+    页面上渲染的完整 URL 就是这个路径再加上 auth_key 签名。
+    """
+    match = re.search(r'<body[^>]+data-history=(["\'])(.*?)\1', source, re.I | re.S)
+    if not match:
+        return ''
+    try:
+        history = json.loads(unescape(match.group(2)))
+    except json.JSONDecodeError:
+        return ''
+    return str(history.get('cover') or '').strip()

@@ -10,7 +10,7 @@ import random
 import time
 
 from .edge_crypto import EdgeChannel
-from .core import signed_cover_url
+from .core import cover_relative_path, signed_cover_url
 
 
 LOG = logging.getLogger(__name__)
@@ -246,4 +246,6 @@ class HuangguoClient:
             if not html:
                 LOG.warning('album=%s cover detail fetch failed: %s', album_id, error)
                 return ''
-        return signed_cover_url(html)
+        # 详情页里有十几张图（首屏推荐位 + 相关推荐），必须用 data-history
+        # 里本剧封面的相对路径去精确匹配，否则抓到的是别人的封面。
+        return signed_cover_url(html, cover_relative_path(html))
