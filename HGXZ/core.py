@@ -100,12 +100,20 @@ def parse_category_cards(source: str, category: str) -> list[Album]:
     1560 部就是八小时。列表页 39 页只要几分钟。
     """
     albums: list[Album] = []
+    seen_ids: set[int] = set()
     for segment in source.split('class="hg-drama-card"')[1:]:
-        block = segment[:2000]
+        # 不要按固定长度截断：短卡片会被截到下一张卡片的图，取到别人的封面。
+        # 只在本卡片自己的结构范围内解析（到 body/title 块结束为止）。
+        cut = segment.find('hg-drama-card__body')
+        block = segment[:cut + 600] if cut > 0 else segment[:4000]
         href = re.search(r'href="/(?:video|detail)/(\d+)/"', block)
         if not href:
             continue
         album_id = int(href.group(1))
+        if album_id in seen_ids:
+            # 同一页里同一部剧可能被渲染两次（推荐位 + 列表区），只取第一次。
+            continue
+        seen_ids.add(album_id)
         title_match = re.search(r'class="hg-drama-card__title"><a[^>]*>(.*?)</a>', block, re.S)
         title = unescape(title_match.group(1)).strip() if title_match else ''
         if not title:
@@ -199,19 +207,28 @@ def _meta(source: str, key: str, attr: str = 'name') -> str:
 _COVER_HOST_HINT = re.compile(r'data-src=["\'](https?://[^"\']+\.(?:jpe?g|png|webp)[^"\']*)["\']', re.I)
 
 
-def signed_cover_url(source: str) -> str:
-    """详情页里带签名的封面直链。
+def signed_cover_url(source: str, relative: str = '') -> str:
+    """取封面直链。
 
-    站点把封面挂在 CDN 上（pic.drleao.cn），URL 带 auth_key 时效签名，
-    写在首屏卡片的 <img data-src> 上。og:image 走的是另一个已失效的域名，
-    因此优先用这个。
+    站点在 ``data-history`` 的 ``cover`` 字段给出本剧封面的相对路径
+    （如 ``/upload_01/xiao/20260929/xxx.jpeg``），但不带签名；页面上
+    渲染的是同一个路径加上 ``auth_key`` 的完整 URL。因此优先用相对路径
+    去精确匹配，匹配不到才退回「页面第一张图」。
+
+    早先无条件取第一张 ``data-src``，拿到的是首屏推荐位那部剧的封面，
+    导致大批专辑共用同一张图。
     """
-    for url in _COVER_HOST_HINT.findall(source):
-        candidate = unescape(url).strip()
-        if 'cover-placeholder' in candidate or '/static/' in candidate:
-            continue
-        return candidate
-    return ''
+    candidates = [unescape(url).strip() for url in _COVER_HOST_HINT.findall(source)]
+    candidates = [c for c in candidates
+                  if 'cover-placeholder' not in c and '/static/' not in c]
+    if not candidates:
+        return ''
+    rel = (relative or '').strip().lstrip('/')
+    if rel:
+        for candidate in candidates:
+            if rel in candidate:
+                return candidate
+    return candidates[0]
 
 
 def parse_detail_html(album_id: int, category: str, source: str) -> Album:
@@ -232,7 +249,9 @@ def parse_detail_html(album_id: int, category: str, source: str) -> Album:
     plot = _meta(source, 'description') or str(history.get('desc') or '')
     # og:image 指向 expose.eisees.com，该域名已连不通（直连超时）；
     # 详情页 <img data-src> 上的 pic.drleao.cn 签名链才是活的封面源。
-    cover = signed_cover_url(source) or _meta(source, 'og:image', 'property')
+    # history.cover 带本剧封面的相对路径，用它精确匹配，避免抓到首屏推荐位那部剧的图。
+    cover = signed_cover_url(source, str(history.get('cover') or '')) \
+        or _meta(source, 'og:image', 'property')
     # A real detail page always carries at least one of these structures. When
     # none is present the response is an anti-bot challenge or an error page,
     # and parsing it would fabricate an album titled "huangguo-<id>".
