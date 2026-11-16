@@ -210,25 +210,22 @@ class Archiver:
         if album is None:
             html = self.client.get_text(f'/video/{album_id}/')
             album = parse_detail_html(album_id, category['name'], html)
-        cat_match = next((c for c in self.config['site']['categories'] if c['name'] == album.category), None)
-        if cat_match:
-            category = cat_match
-        elif album.category != category['name']:
-            # 站点详情页的 cat 字段是泛化名（如「短剧」），与配置里的分类目录名
-            # （如「AI成人短剧」）不一致。按发现上下文归类，不因此丢弃专辑。
-            LOG.debug('album=%s category label %r differs from config %r; using config bucket',
-                      album.id, album.category, category['name'])
+        # 无论分类来源如何，都按专辑的真实分类归桶。挑着下载时传入的是
+        # 占位桶，这里必须纠正，否则漫剧会被建进短剧目录。
+        category = self._resolve_category(album, category)
         if metadata_only:
             # 只发现：信息进库，媒体库一个文件都不碰。
             # 没下载的剧在 Emby 里就是一堆 0 集的空目录，没有任何意义；
             # WebUI 仍然能看到标题、集数、分类，想看的再点订阅。
-            self.state.upsert_album(album.id, album.category, album.title,
+            # 分类写配置里的目录名，别写站点的泛化名，否则 WebUI 会多出
+            # 「短剧」「漫剧」这种重复分类。
+            self.state.upsert_album(album.id, category['name'], album.title,
                                     album.episode_count, album.ended, '')
             self._cache_preview_cover(album)
             return {'album': asdict(album), 'directory': '',
                     'episodes_done': 0, 'metadata_only': True}
         album_dir = self._album_dir(album, category)
-        self.state.upsert_album(album.id, album.category, album.title,
+        self.state.upsert_album(album.id, category['name'], album.title,
                                 album.episode_count, album.ended,
                                 str(album_dir))
         season_dir = album_dir / 'Season 01'
@@ -348,7 +345,12 @@ class Archiver:
         """
         force = bool(only_id)
         if only_id:
-            found = [(only_id, self.config['site']['categories'][0])]
+            # 挑着下载时不能拿第一个分类顶替：漫剧会被建进短剧目录。
+            # 先用库里已记录的分类，没有就等详情页解析出真实分类再定。
+            bucket = self._category_bucket(only_id)
+            if bucket is None:
+                bucket = self.config['site']['categories'][0]
+            found = [(only_id, bucket)]
             cards: dict[int, Album] = {}
         else:
             # 列表页的卡片已经带齐标题/集数/评分/封面，直接拿来做发现，
@@ -404,11 +406,41 @@ class Archiver:
                  len(results), failures, skipped_complete, skipped_known, episodes_done)
         return results, failures
 
+    def _resolve_category(self, album: Album, fallback: dict) -> dict:
+        """按专辑的真实分类匹配配置里的分类桶。
+
+        站点详情页/卡片上的 cat 是泛化名（「短剧」「漫剧」），配置里用的是
+        目录名（「AI成人短剧」「AI成人漫剧」），直接等值比对必然落空，
+        进而沿用调用方传入的桶——挑着下载时就可能把漫剧建进短剧目录。
+        这里退一步做包含匹配。
+        """
+        categories = self.config['site']['categories']
+        label = (album.category or '').strip()
+        if label:
+            for category in categories:
+                if category['name'] == label:
+                    return category
+            for category in categories:
+                name = category['name']
+                if label in name or name in label:
+                    return category
+        return fallback
+
+    def _category_bucket(self, album_id: int) -> dict | None:
+        """取某部专辑在配置里对应的分类桶（优先用库里已记录的分类）。"""
+        categories = self.config['site']['categories']
+        row = self.state.album_row(album_id)
+        if row and row['category']:
+            for category in categories:
+                if category['name'] == row['category']:
+                    return category
+        return None
+
     def _category_for(self, album: Album) -> dict:
         for category in self.config['site']['categories']:
             if category['name'] == album.category:
                 return category
-        return self.config['site']['categories'][0]
+        return self._resolve_category(album, self.config['site']['categories'][0])
 
     def _unchanged_known(self, album_id: int, card: Album | None) -> bool:
         """列表页的集数与库里一致时，判定这部剧本轮无需再处理。"""
