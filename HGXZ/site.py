@@ -49,67 +49,81 @@ class HuangguoClient:
         if wait > 0:
             time.sleep(wait + random.uniform(0, min(0.25, self.request_interval / 4)))
 
-    # 备用站点最多试这么多个：8 个候选串行尝试，每个超时一次就是好几分钟，
-    # 足以让整轮同步看起来像卡死。主站探活成功就会重置回 0。
-    MAX_BACKUP_CANDIDATES = 2
+    # 阶梯切换：锁定当前域名，它挂了才按配置顺序往下试，试到能用就锁住。
+    # 不做候选个数上限——实测 9 个备用域名全部可用，砍掉候选等于白白浪费。
+    # 也不并发轮询，避免每次切换都重新 TLS 握手把整轮同步拖成龟速。
+    STALL_TIMEOUT = 25.0
 
     def _candidates(self, is_absolute: bool) -> list[str | None]:
         if is_absolute:
             return [None]
-        backups = [url for url in self.base_urls if url != self.base_url][:self.MAX_BACKUP_CANDIDATES]
         if self._base_stable:
-            # 当前站点连续成功过，就只用它。频繁在主站/备用站之间来回切，
-            # 每次都要重新 TLS 握手，反而把整轮同步拖成龟速。
+            # 当前域名连续成功过，只用它；失败时由 _request 重新走完整候选。
             return [self.base_url]
-        candidates = [self.base_url, *backups]
+        ordered: list[str | None] = [self.base_url]
         if self.base_url != self.base_urls[0]:
-            # After a failover, probe the primary host now and then so a
-            # transient outage does not pin us to a backup forever.
+            # 已经切到备用站了，定期回探主站，避免临时故障把主站永久踢出。
             self._backup_requests += 1
             if self._backup_requests >= 20:
                 self._backup_requests = 0
-                candidates = [self.base_urls[0], self.base_url, *backups]
-        return candidates
+                ordered = [self.base_urls[0]]
+        for url in self.base_urls:
+            if url not in ordered:
+                ordered.append(url)
+        return ordered
 
     def _request(self, method: str, path: str, *, data: bytes | None = None, headers: dict | None = None) -> bytes:
         self._throttle()
         is_absolute = path.startswith('http')
-        candidates = self._candidates(is_absolute)
         last_error: Exception | None = None
         try:
-            # 容器到站点的 TLS 握手会间歇性断开，同一个候选域名重试往往立刻就能成功，
-            # 因此每个候选给两次机会，避免一次抖动就把整轮同步判死。
-            for index, candidate in enumerate(candidates):
+            # 第一轮用缓存好的候选（稳定的域名只会有它自己）。
+            candidates = self._candidates(is_absolute)
+            tried: list[str | None] = []
+            while candidates:
+                candidate = candidates[0]
+                tried.append(candidate)
                 url = path if is_absolute else candidate + path
                 referer = self.base_url + '/' if is_absolute else candidate + '/'
                 request_headers = {'User-Agent': self.user_agent, 'Referer': referer}
                 request_headers.update(headers or {})
-                for attempt in range(2):
+                outcome = None
+                for attempt in range(3):
                     req = Request(url, method=method, data=data, headers=request_headers)
                     try:
                         with self._opener.open(req, timeout=self.timeout) as response:
                             body = response.read()
-                        if candidate and candidate != self.base_url:
-                            LOG.warning('site base URL switched to: %s', candidate)
-                            self.base_url = candidate
-                            self._backup_requests = 0
-                            self._streak = 0
-                            self._base_stable = False
-                        else:
-                            self._streak += 1
-                            if self._streak >= self._STABLE_STREAK:
-                                self._base_stable = True
-                        return body
+                        outcome = body
+                        break
                     except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
                         last_error = error
                         self._streak = 0
                         self._base_stable = False
-                        if attempt == 0:
-                            time.sleep(0.6)
+                        if is_absolute:
+                            if attempt == 2:
+                                raise
+                            time.sleep(0.6 * (attempt + 1))
                             continue
-                        if is_absolute or index == len(candidates) - 1:
-                            raise
-                        LOG.warning('site request failed via %s; trying backup: %s', candidate, error)
+                        if attempt < 2:
+                            time.sleep(0.6 * (attempt + 1))
+                if outcome is not None:
+                    if candidate and candidate != self.base_url:
+                        LOG.warning('site base URL switched to: %s', candidate)
+                        self.base_url = candidate
+                        self._backup_requests = 0
+                        self._streak = 1
+                        self._base_stable = False
+                    else:
+                        self._streak += 1
+                        if self._streak >= self._STABLE_STREAK:
+                            self._base_stable = True
+                    return outcome
+                # 这个域名三次都没通，换下一个（若还没到列表末尾）。
+                if is_absolute or len(candidates) <= 1:
+                    break
+                LOG.warning('site request failed via %s; trying backup: %s', candidate, last_error)
+                rest = [u for u in self.base_urls if u not in tried]
+                candidates = rest[:1] + rest[1:]
         finally:
             self.last_request = time.monotonic()
         raise last_error or RuntimeError('site request failed')

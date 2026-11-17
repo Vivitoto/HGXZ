@@ -22,10 +22,13 @@ _cover_cache_dir: Path | None = None
 _log_buffer: LogBuffer | None = None
 _archiver_ref: list = []
 _sync_status: dict = {'running': False, 'last_sync': None, 'last_error': None}
-# Shared by the scheduled loop (cli.run_daemon) and every WebUI trigger so two
-# syncs can never run at once -- they would download the same episode into the
-# same ".part" file.
+# 定时同步独占：它扫全站并写库，不该和手动下载抢带宽。
 _sync_lock = Lock()
+# 手动下载按专辑 id 上锁：不同剧可以并行，同一部剧重复点击仍被挡住，
+# 避免两个线程往同一个 .part 文件里写。
+_album_locks: dict[int, Lock] = {}
+_album_locks_guard = Lock()
+_running_albums: set[int] = set()
 
 
 def try_acquire_sync() -> bool:
@@ -43,6 +46,29 @@ def release_sync() -> None:
         _sync_lock.release()
     except RuntimeError:
         pass
+
+
+def try_acquire_album(album_id: int) -> bool:
+    """按专辑 id 抢锁。同一部剧已在下载时返回 False。"""
+    with _album_locks_guard:
+        if album_id in _running_albums:
+            return False
+        _running_albums.add(album_id)
+        _album_locks.setdefault(album_id, Lock())
+    _sync_status['running'] = True
+    return True
+
+
+def release_album(album_id: int) -> None:
+    with _album_locks_guard:
+        _running_albums.discard(album_id)
+        if not _running_albums:
+            _sync_status['running'] = False
+
+
+def running_album_ids() -> list[int]:
+    with _album_locks_guard:
+        return sorted(_running_albums)
 
 
 def mark_sync_finished() -> None:
@@ -154,20 +180,48 @@ def create_app() -> FastAPI:
                            all_subscribed: bool = False):
         """手动同步。
 
-        album_id 指定时只下载那一部（挑着下）；
+        album_id 指定时只下载那一部（挑着下），不同专辑可以并行；
         all_subscribed=True 时只下载订阅中的专辑；
-        都不给则全量同步（发现 + 下载全部，原行为）。
+        都不给则全量同步（发现 + 下载全部，原行为），这种走全局独占锁。
         """
         if not _archiver_ref:
             return JSONResponse({'error': 'not ready'}, 503)
         archiver = _archiver_ref[0]
-        if not _start_background(
-                'manual-sync',
-                lambda: archiver.scan(only_id=album_id,
-                                      subscribed_only=all_subscribed)):
-            return JSONResponse({'error': '同步正在进行中'}, 409)
+
+        if album_id is None:
+            # 全量/订阅同步会扫全站并写库，保持独占。
+            if not _start_background(
+                    'manual-sync',
+                    lambda: archiver.scan(subscribed_only=all_subscribed)):
+                return JSONResponse({'error': '同步正在进行中'}, 409)
+            return {'status': 'started', 'album_id': None,
+                    'subscribed_only': all_subscribed}
+
+        # 单部下载：只按专辑 id 上锁，不同剧可并行；同一部重复点击被挡住。
+        # 不占用全局锁——那个是给全量/定时同步用的，否则并行无从谈起。
+        if not _sync_lock.locked() and try_acquire_album(album_id):
+            pass
+        elif _sync_lock.locked():
+            return JSONResponse({'error': '全量同步正在进行中'}, 409)
+        else:
+            return JSONResponse(
+                {'error': f'专辑 {album_id} 正在下载中'}, 409)
+
+        def _run():
+            try:
+                archiver.scan(only_id=album_id)
+                mark_sync_finished()
+            except Exception as exc:
+                _sync_status['last_error'] = str(exc)
+                LOG.exception('album %s download failed: %s', album_id, exc)
+            finally:
+                release_album(album_id)
+
+        import threading
+        threading.Thread(target=_run, daemon=True,
+                         name=f'album-{album_id}').start()
         return {'status': 'started', 'album_id': album_id,
-                'subscribed_only': all_subscribed}
+                'subscribed_only': False}
 
     @app.post('/api/albums/{album_id}/subscribe')
     async def set_subscribe(album_id: int, subscribed: bool = True):

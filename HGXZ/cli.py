@@ -208,7 +208,19 @@ class Archiver:
                    force: bool = False,
                    album: Album | None = None) -> dict:
         if album is None:
-            html = self.client.get_text(f'/video/{album_id}/')
+            # 站点 TLS 抖动频繁，详情页一次失败就判死会让「点下载」经常报错。
+            html = ''
+            last_error: Exception | None = None
+            for attempt in range(4):
+                try:
+                    html = self.client.get_text(f'/video/{album_id}/')
+                    break
+                except Exception as error:
+                    last_error = error
+                    if attempt < 3:
+                        time.sleep(1.5 * (attempt + 1))
+            if not html:
+                raise RuntimeError(f'album {album_id} 详情页获取失败: {last_error}')
             album = parse_detail_html(album_id, category['name'], html)
         # 无论分类来源如何，都按专辑的真实分类归桶。挑着下载时传入的是
         # 占位桶，这里必须纠正，否则漫剧会被建进短剧目录。
