@@ -202,26 +202,55 @@ class Archiver:
             return None
         return None
 
+    def _fetch_detail(self, album_id: int, category: dict, attempts: int = 4) -> Album | None:
+        """抓详情页并解析；站点 TLS 抖动频繁，失败多次才放弃。
+
+        详情页才有的字段：简介（plot）、精确标签（tags）、更新文案。
+        列表卡片只有标题/集数/评分/封面，没有简介。
+        """
+        html = ''
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                html = self.client.get_text(f'/video/{album_id}/')
+                break
+            except Exception as error:
+                last_error = error
+                if attempt < attempts - 1:
+                    time.sleep(1.5 * (attempt + 1))
+        if not html:
+            if last_error is not None:
+                LOG.warning('album=%s 详情页获取失败: %s', album_id, last_error)
+            return None
+        try:
+            return parse_detail_html(album_id, category['name'], html)
+        except Exception as error:
+            LOG.warning('album=%s 详情页解析失败: %s', album_id, error)
+            return None
+
     def sync_album(self, album_id: int, category: dict, *,
                    metadata_only: bool = False,
                    max_episodes: int | None = None,
                    force: bool = False,
                    album: Album | None = None) -> dict:
         if album is None:
-            # 站点 TLS 抖动频繁，详情页一次失败就判死会让「点下载」经常报错。
-            html = ''
-            last_error: Exception | None = None
-            for attempt in range(4):
-                try:
-                    html = self.client.get_text(f'/video/{album_id}/')
-                    break
-                except Exception as error:
-                    last_error = error
-                    if attempt < 3:
-                        time.sleep(1.5 * (attempt + 1))
-            if not html:
-                raise RuntimeError(f'album {album_id} 详情页获取失败: {last_error}')
-            album = parse_detail_html(album_id, category['name'], html)
+            detail = self._fetch_detail(album_id, category)
+            if detail is None:
+                raise RuntimeError(f'album {album_id} 详情页获取失败')
+            album = detail
+        elif not album.plot and not metadata_only:
+            # 订阅追更时传入的是列表卡片，卡片上没有简介字段。要下载的剧
+            # 必须写 tvshow.nfo，没有简介 Emby 里就是一片空白——补抓一次详情页，
+            # 失败就用卡片信息照常下载（简介可以下次再补，视频不能等）。
+            detail = self._fetch_detail(album_id, category, attempts=2)
+            if detail is not None:
+                # 卡片上的分类是配置目录名，比详情页的泛化名「短剧」准确，保留。
+                album = Album(detail.id, album.category or detail.category,
+                              detail.title or album.title, detail.plot,
+                              detail.year or album.year, detail.tags or album.tags,
+                              detail.episode_count or album.episode_count,
+                              detail.ended, detail.cover_url or album.cover_url,
+                              detail.score or album.score)
         # 无论分类来源如何，都按专辑的真实分类归桶。挑着下载时传入的是
         # 占位桶，这里必须纠正，否则漫剧会被建进短剧目录。
         category = self._resolve_category(album, category)
