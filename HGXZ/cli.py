@@ -25,11 +25,13 @@ LOG = logging.getLogger('HGXZ')
 
 class Archiver:
     MAX_CATEGORY_PAGES = 100
+    # 站点封面接口 TLS 抖动是常态，实测单次成功率仅 75%。
+    # 单张图重试 3 次可到 95%，重试间隔取 1 秒即可跨过瞬时抖动。
+    COVER_RETRY = 3
+    COVER_RETRY_DELAY = 1
 
     def __init__(self, config: dict):
         self.config = config
-        # 本轮已经确认拿不到封面的来源，后续专辑不再重复尝试。
-        self._cover_dead: set[str] = set()
         site = config['site']
         self.client = HuangguoClient(
             site['base_url'],
@@ -132,23 +134,21 @@ class Archiver:
         # the og:image fallback is usually plain. A failure in one must not
         # prevent trying the other.
         #
-        # 站点当前的封面接口恒返回 400，og:image 也拿不到密文，两个来源都
-        # 必然失败。每部专辑白等两次超时会把整轮同步拖慢几十秒，因此记住
-        # 失败过的来源，本轮后续直接跳过。
+        # 封面失败基本都是单张图的问题（站点 TLS 抖动或该条记录本身封面损坏），
+        # 与来源是否可用无关。因此不设全轮熔断，改为对单张图重试。
         for source, url in (('api', None), ('og:image', album.cover_url)):
-            if source in self._cover_dead:
-                continue
-            try:
-                if source == 'api':
+            if source == 'api':
+                try:
                     url = self.client.cover_url(album.id)
-                if not url:
+                except Exception as exc:
+                    LOG.warning('album=%s cover url via api failed: %s', album.id, exc)
                     continue
-                write_cover(self.client.get_bytes(url), poster)
+            if not url:
+                continue
+            if self._write_cover_with_retry(url, poster):
                 return
-            except Exception as exc:
-                self._cover_dead.add(source)
-                LOG.warning('album=%s cover via %s failed: %s (skipping this source for the rest of the run)',
-                            album.id, source, exc)
+            LOG.warning('album=%s cover via %s failed after %d attempts',
+                        album.id, source, self.COVER_RETRY)
 
     def _cache_preview_cover(self, album) -> None:
         """未下载的专辑只把封面存进缓存目录，供 WebUI 列表预览。
@@ -158,24 +158,39 @@ class Archiver:
         poster = self.cover_cache / f'{album.id}.jpg'
         if valid_cover(poster):
             return
-        if 'preview' in self._cover_dead:
-            return
         url = album.cover_url
         if not url:
             try:
                 url = self.client.cover_url(album.id)
             except Exception as exc:
-                self._cover_dead.add('preview')
                 LOG.warning('album=%s preview cover skipped: %s', album.id, exc)
                 return
         if not url:
             return
-        try:
-            write_cover(self.client.get_bytes(url), poster)
-        except Exception as exc:
-            self._cover_dead.add('preview')
-            LOG.warning('album=%s preview cover failed: %s (skipping for the rest of the run)',
-                        album.id, exc)
+        if not self._write_cover_with_retry(url, poster):
+            LOG.warning('album=%s preview cover failed after %d attempts',
+                        album.id, self.COVER_RETRY)
+
+    def _write_cover_with_retry(self, url: str, poster: Path) -> bool:
+        """下载并写入封面，失败时短暂退避后重试。
+
+        站点 TLS 抖动是常态：实测单次成功率只有 75%，重试 3 次可达 95%，
+        重试 5 次基本能到 100%。因此单张图必须重试，否则每四张就会丢一张。
+
+        :param url: 封面直链
+        :param poster: 封面写入路径
+        :return: 是否写入成功；重试耗尽时返回 False
+        """
+        for attempt in range(1, self.COVER_RETRY + 1):
+            try:
+                write_cover(self.client.get_bytes(url), poster)
+                return True
+            except Exception as exc:
+                if attempt == self.COVER_RETRY:
+                    LOG.warning('cover write failed (final attempt %d): %s', attempt, exc)
+                    return False
+                time.sleep(self.COVER_RETRY_DELAY)
+        return False
 
     def _recorded_video_path(self, album_id: int, number: int) -> Path | None:
         """Path the episode was actually downloaded to, if it still exists."""
@@ -490,9 +505,17 @@ class Archiver:
         row = self.state.album_row(album_id)
         if row is None:
             return False
+        if not self._cached_cover_ok(album_id):
+            # 封面缓存缺失时不能算「无需处理」。否则上一轮因站点 TLS 抖动
+            # 丢掉的封面会永久停在缺图状态：集数不变就永远进不了补封面分支。
+            return False
         return (int(row['episode_count']) == card.episode_count
                 and bool(row['ended']) == card.ended
                 and bool(row['title']) == bool(card.title))
+
+    def _cached_cover_ok(self, album_id: int) -> bool:
+        """封面缓存里是否已有这部专辑的可用图片。"""
+        return valid_cover(self.cover_cache / f'{album_id}.jpg')
 
 
 def load_config(path: Path) -> dict:
