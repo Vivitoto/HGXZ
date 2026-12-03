@@ -147,13 +147,23 @@ class Archiver:
     def site_reachable(self) -> bool:
         """快速判断当前站点域名还能不能用。
 
-        只要求抓到首页有内容——一次请求，几百毫秒。用它决定要不要花二十秒
-        跑完整的发布页发现。
+        一次请求、几百毫秒，用来决定要不要花二十秒跑完整的发布页发现。
+
+        关键在于：``get_text`` 走的是带阶梯切换的 ``_request``，主域名挂了它会
+        自动换成备用域名。所以只看「请求有没有成功」会得出错误结论——主域名
+        明明已经废了，请求照样返回内容，判定就永远是健康，启动时永远跳过自动
+        纠正。这里比对请求前后的 ``base_url``：一旦在请求过程中被换掉，就说明
+        首选域名本身已经不可用，即便内容取到了也要触发重新发现。
         """
+        before = self.client.base_url
         try:
             html = self.client.get_text('/')
         except Exception as exc:  # noqa: BLE001
             LOG.warning('当前站点 %s 不可用: %s', self.client.base_url, exc)
+            return False
+        if self.client.base_url != before:
+            LOG.warning('首选域名 %s 不可用，已自动切到 %s',
+                        before, self.client.base_url)
             return False
         return len(html) > 1024
 

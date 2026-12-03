@@ -16,6 +16,7 @@ import logging
 
 from .cli import Archiver
 from .core import scan_category_pages
+from .cover import valid_cover, write_cover
 from .publisher import fetch_cdn_config
 
 LOG = logging.getLogger('HGXZ')
@@ -52,16 +53,33 @@ def backfill(archiver: Archiver, *, dry_run: bool = False,
                 'saved': 0, 'failed': 0}
 
     total = state_album_count(state)
-    have = {int(p.stem) for p in cover_dir.glob('*.jpg')}
+    # 不能只看文件在不在：早先版本写坏过 0 字节和 HTML 错误页，文件存在
+    # 但根本不是图。valid_cover 同时校验大小和图片魔数，两种都捞出来。
+    have: set[int] = set()
+    broken: list[int] = []
+    for path in cover_dir.glob('*.jpg'):
+        try:
+            album_id = int(path.stem)
+        except ValueError:
+            continue
+        if valid_cover(path):
+            have.add(album_id)
+        else:
+            broken.append(album_id)
+
     missing = [aid for aid in wanted if aid not in have]
+    # 损坏的封面也要重下，排在缺的后面
+    missing.extend(aid for aid in broken if aid in wanted and aid not in set(missing))
     if limit:
         missing = missing[:limit]
 
     stats = {'albums': total, 'cached': len(have),
              'missing': len(wanted) - len(have & set(wanted)),
+             'broken': len(broken),
              'queued': len(missing), 'saved': 0, 'failed': 0}
-    LOG.info('封面情况: 共 %d 部, 已有 %d, 待补 %d',
-             stats['albums'], stats['cached'], stats['queued'])
+    LOG.info('封面情况: 共 %d 部, 正常 %d, 待补 %d, 损坏重下 %d',
+             stats['albums'], stats['cached'], stats['queued'],
+             stats['broken'])
     if dry_run:
         return stats
 
@@ -73,7 +91,6 @@ def backfill(archiver: Archiver, *, dry_run: bool = False,
         host = archiver.image_hosts.active
     LOG.info('使用图床 %s', host)
 
-    from .cover import write_cover
     for index, album_id in enumerate(missing, 1):
         url = wanted[album_id]
         destination = cover_dir / f'{album_id}.jpg'
