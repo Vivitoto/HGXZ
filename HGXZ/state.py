@@ -149,16 +149,23 @@ class StateDB:
 
     def all_albums(self, category: str | None = None,
                    status: str | None = None,
-                   search: str | None = None) -> list[dict]:
+                   search: str | None = None,
+                   limit: int | None = None,
+                   offset: int = 0,
+                   sort: str = 'recent') -> list[dict]:
         query = '''
           SELECT a.*,
             COALESCE(e.done_count, 0) AS done_count,
-            COALESCE(e.failed_count, 0) AS failed_count
+            COALESCE(e.failed_count, 0) AS failed_count,
+            COALESCE(e.done_bytes, 0) AS done_bytes,
+            COALESCE(e.last_done_at, '') AS last_done_at
           FROM albums a
           LEFT JOIN (
             SELECT album_id,
               SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_count,
-              SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count
+              SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count,
+              SUM(CASE WHEN status='done' THEN size_bytes ELSE 0 END) AS done_bytes,
+              MAX(CASE WHEN status='done' THEN updated_at ELSE NULL END) AS last_done_at
             FROM episodes GROUP BY album_id
           ) e ON a.id = e.album_id
           WHERE 1=1
@@ -183,9 +190,70 @@ class StateDB:
                       ' AND a.subscribed = 0')
         elif status == 'downloading':
             query += ' AND (a.ended = 0 OR COALESCE(e.done_count, 0) < a.episode_count)'
-        query += ' ORDER BY a.last_checked_at DESC'
+        elif status == 'completed':
+            # 「已经下全」：不要求站点标记完结，本地集数够了就算
+            query += (' AND a.episode_count > 0'
+                      ' AND COALESCE(e.done_count, 0) >= a.episode_count')
+        elif status == 'downloaded':
+            # 「有任何一集下载完成」，含还没下完的
+            query += ' AND COALESCE(e.done_count, 0) > 0'
+        elif status == 'empty':
+            # 库里有一集没成的
+            query += ' AND COALESCE(e.done_count, 0) = 0'
+
+        order_map = {
+            'recent': 'a.last_checked_at DESC',
+            'downloaded': 'e.last_done_at IS NULL, e.last_done_at DESC',
+            'progress': ('(CAST(COALESCE(e.done_count,0) AS REAL) / '
+                         'MAX(a.episode_count,1)) DESC'),
+            'size': 'COALESCE(e.done_bytes, 0) DESC',
+            'title': 'a.title COLLATE NOCASE ASC',
+            'episodes': 'a.episode_count DESC',
+        }
+        query += ' ORDER BY ' + order_map.get(sort, order_map['recent'])
+
+        if limit is not None:
+            query += ' LIMIT ?'
+            params.append(int(limit))
+            if offset:
+                query += ' OFFSET ?'
+                params.append(int(offset))
         with self._lock:
             return [dict(row) for row in self.conn.execute(query, params)]
+
+    def album_counts(self, category: str | None = None,
+                     search: str | None = None) -> dict:
+        """各状态的专辑数量，供 WebUI 筛选器显示「已完成 312 部」这类信息。"""
+        base = 'SELECT a.*, COALESCE(e.done_count,0) AS done_count, ' \
+               'COALESCE(e.failed_count,0) AS failed_count ' \
+               'FROM albums a LEFT JOIN (SELECT album_id, ' \
+               "SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_count, " \
+               "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count " \
+               'FROM episodes GROUP BY album_id) e ON e.album_id = a.id WHERE 1=1'
+        params: list = []
+        if category:
+            base += ' AND a.category = ?'
+            params.append(category)
+        if search:
+            base += ' AND a.title LIKE ?'
+            params.append(f'%{search}%')
+        with self._lock:
+            rows = [dict(row) for row in self.conn.execute(base, params)]
+        completed = downloaded = failed = subscribed = 0
+        for row in rows:
+            total = row.get('episode_count') or 0
+            done = row.get('done_count') or 0
+            if row.get('failed_count'):
+                failed += 1
+            if row.get('subscribed'):
+                subscribed += 1
+            if done > 0:
+                downloaded += 1
+            if total > 0 and done >= total:
+                completed += 1
+        return {'total': len(rows), 'completed': completed,
+                'downloaded': downloaded, 'failed': failed,
+                'subscribed': subscribed, 'empty': len(rows) - downloaded}
 
     def clear_missing_directories(self) -> int:
         """把指向已不存在目录的 directory 字段清空。

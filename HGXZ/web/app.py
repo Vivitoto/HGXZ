@@ -116,10 +116,30 @@ def create_app() -> FastAPI:
         category: str | None = Query(None),
         status: str | None = Query(None),
         search: str | None = Query(None),
+        limit: int | None = Query(None, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        sort: str = Query('recent'),
     ):
+        """专辑列表。
+
+        支持分页与排序：库里有近两千部剧，之前一次性全返回、前端只展示前
+        六条，等于其余全看不见。``limit`` 不传时保持旧行为（全量返回）。
+        """
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        return _state_db.all_albums(category=category, status=status, search=search)
+        return _state_db.all_albums(category=category, status=status,
+                                    search=search, limit=limit,
+                                    offset=offset, sort=sort)
+
+    @app.get('/api/albums/counts')
+    async def album_counts(
+        category: str | None = Query(None),
+        search: str | None = Query(None),
+    ):
+        """各状态专辑数量，供筛选器直接显示数字。"""
+        if not _state_db:
+            return JSONResponse({'error': 'not ready'}, 503)
+        return _state_db.album_counts(category=category, search=search)
 
     @app.get('/api/albums/{album_id}')
     async def album_detail(album_id: int):

@@ -244,18 +244,25 @@ class Archiver:
         """未下载的专辑只把封面存进缓存目录，供 WebUI 列表预览。
 
         媒体库保持干净：没人订阅的剧不该在 Emby 里生成任何文件。
+
+        优先级：卡片自带的 webp 地址 -> 详情页。列表卡片解析时已经算好 webp
+        地址了，先去抓详情页等于每部剧白跑一次 8-12 秒的请求——全量发现时
+        这部分就是几百秒。
         """
         poster = self.cover_cache / f'{album.id}.jpg'
         if valid_cover(poster):
             return
         if self.image_hosts.webp_disabled:
             return
+        # 卡片上的地址已经是可下载的 webp，直接用它，不必再抓详情页。
+        if album.cover_url and self._write_cover_with_retry(album.cover_url, poster):
+            self.image_hosts.report_success()
+            return
         try:
             url = self.client.cover_url(album.id, self.image_hosts.active)
         except Exception as exc:
             LOG.warning('album=%s preview detail cover skipped: %s', album.id, exc)
             url = ''
-        url = url or album.cover_url
         if not url:
             return
         if self._write_cover_with_retry(url, poster):
@@ -581,15 +588,16 @@ class Archiver:
         skipped_complete = 0
         skipped_known = 0
         for album_id, category in found:
-            if not force and self._complete_and_fresh(album_id):
-                skipped_complete += 1
-                continue
-            # 未订阅的专辑只发现：库里已有且集数没变，就不必再动。
-            # 这一条是同步提速的关键——存量不需要每轮重新落库。
+            # 追更是靠「卡片集数 vs 库里集数」判断的，这条只对未订阅的剧生效：
+            # 订阅中的剧每轮都要走下去，由 sync_album 内部判断哪些集已下过。
+            # 一旦把这条放宽到订阅剧，它们下完第一轮后就再也发现不到新集数。
             if (not force and subscribed_only
                     and not self.state.is_subscribed(album_id)
                     and self._unchanged_known(album_id, cards.get(album_id))):
                 skipped_known += 1
+                continue
+            if not force and self._complete_and_fresh(album_id):
+                skipped_complete += 1
                 continue
             # 只有订阅中的专辑才自动下载；其余仅更新元数据（发现新剧）。
             # 手动指定 only_id 时一律下载——那是用户明确点了「下载」。

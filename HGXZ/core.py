@@ -146,7 +146,9 @@ def parse_category_cards(source: str, category: str) -> list[Album]:
         episode_count = max(numbers, default=1)
         ended = bool(re.search(r'全\s*\d+\s*集|已完结|完结', episode_label))
         tags_match = re.search(r'sr-only">《[^》]*》([^<]*)<', block)
-        tags = [t.strip() for t in re.split(r'[,，\s]+', tags_match.group(1)) if t.strip()]
+        # 站点改版会少掉这个标签，缺了就当没标签，不能让整页解析崩掉。
+        tags = [t.strip() for t in re.split(r'[,，\s]+', tags_match.group(1))
+                if t.strip()] if tags_match else []
         year_match = re.search(r'/upload[^/]*/[^/]*/(20\d{2})\d{4}/', cover) or re.search(r'/(20\d{2})\d{4}/', cover)
         year = int(year_match.group(1)) if year_match else 0
         albums.append(Album(album_id, category, title or f'huangguo-{album_id}', plot,
@@ -156,14 +158,22 @@ def parse_category_cards(source: str, category: str) -> list[Album]:
 
 
 def scan_category_pages(fetch, category: dict, max_pages: int = 100,
-                        on_page=None) -> list[Album]:
+                        on_page=None, consecutive_limit: int = 10,
+                        skipped_pages: list[int] | None = None) -> list[Album]:
     """逐页抓分类列表并解析卡片，遇到空页或重复页即停。
 
     ``fetch(path) -> html`` 由调用方提供，便于复用现有重试/代理逻辑。
+
+    单页失败只跳过该页，不中止整轮——站点 TLS 抖动是常态，一页失败就
+    放弃会连带丢掉后面所有页的剧。实测抖动率约三分之一，「连续 3 页失败」
+    是正常现象而非站点故障，所以阈值放到 10 页才判定异常。
     """
     collected: list[Album] = []
     seen: set[int] = set()
     total: int | None = None
+    consecutive_failures = 0
+    if skipped_pages is None:
+        skipped_pages = []
     page = 1
     while page <= max_pages:
         path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
@@ -185,9 +195,21 @@ def scan_category_pages(fetch, category: dict, max_pages: int = 100,
             code = getattr(last_error, 'code', None)
             if code == 404:
                 LOG.info('category=%s page=%d 不存在，该分类已抓完', category['name'], page)
-            else:
-                LOG.warning('category=%s page=%d failed, stopping: %s', category['name'], page, last_error)
-            break
+                break
+            # 抖动导致的失败只跳过这一页，不能中止整轮：实测第 46 页抖一次
+            # 就会丢掉后面所有页的剧，而这类失败每天都会遇到。
+            skipped_pages.append(page)
+            consecutive_failures += 1
+            LOG.warning('category=%s page=%d 抓取失败，跳过该页继续: %s',
+                        category['name'], page, last_error)
+            if consecutive_failures >= consecutive_limit:
+                # 连续多页失败说明站点已经不可用，再扫也是白等。
+                LOG.error('category=%s 连续 %d 页失败，判定站点异常，停止本分类',
+                          category['name'], consecutive_failures)
+                break
+            page += 1
+            continue
+        consecutive_failures = 0
         cards = parse_category_cards(html, category['name'])
         fresh = [c for c in cards if c.id not in seen]
         if not fresh:
@@ -201,6 +223,9 @@ def scan_category_pages(fetch, category: dict, max_pages: int = 100,
             break
         total = total or None
         page += 1
+    if skipped_pages:
+        LOG.warning('category=%s 本轮有 %d 页抓取失败未覆盖: %s',
+                    category['name'], len(skipped_pages), skipped_pages)
     return collected
 
 

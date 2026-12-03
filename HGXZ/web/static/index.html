@@ -63,6 +63,10 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .card-body{padding:18px}
 .section-title{font-size:.8em;font-weight:600;color:var(--text3);text-transform:uppercase;
   letter-spacing:.08em;margin:24px 0 12px}
+.section-title{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.section-link{font-size:1em;text-transform:none;letter-spacing:0;color:var(--accent, #5ab4ff);
+  text-decoration:none;font-weight:500}
+.section-link:hover{text-decoration:underline}
 
 /* ---------- Stats ---------- */
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
@@ -264,7 +268,10 @@ header .container{display:flex;align-items:center;justify-content:space-between;
     <div class="section-title">分类进度</div>
     <div class="card"><div class="card-body" id="cat-stats"><div class="empty">暂无数据</div></div></div>
 
-    <div class="section-title">最近完成</div>
+    <div class="section-title">
+      <span>最近下载</span>
+      <a href="#" onclick="gotoAllDownloaded();return false;" class="section-link">查看全部 →</a>
+    </div>
     <div class="card"><div class="card-body" id="recent"><div class="empty">暂无数据</div></div></div>
   </div>
 
@@ -278,11 +285,20 @@ header .container{display:flex;align-items:center;justify-content:space-between;
         <select class="select" id="filter-category"><option value="">全部分类</option></select>
         <select class="select" id="filter-status">
           <option value="">全部状态</option>
+          <option value="completed">✅ 已下全</option>
+          <option value="downloaded">📥 有下载（含未完成）</option>
+          <option value="downloading">⏳ 未下全</option>
           <option value="new">🆕 新发现（未下载）</option>
           <option value="subscribed">⭐ 已订阅</option>
-          <option value="downloading">下载中</option>
-          <option value="done">已完成</option>
-          <option value="failed">有失败</option>
+          <option value="failed">⚠️ 有失败</option>
+        </select>
+        <select class="select" id="filter-sort">
+          <option value="recent">最近检查</option>
+          <option value="downloaded">最近下载</option>
+          <option value="progress">完成度</option>
+          <option value="size">占用空间</option>
+          <option value="episodes">集数</option>
+          <option value="title">标题</option>
         </select>
         <span class="spacer"></span>
         <button class="btn btn-danger btn-sm" id="btn-retry-all">🔁 重试全部失败</button>
@@ -358,7 +374,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 'use strict';
 const API = '';
 let ws = null, currentAlbumId = null, debounceTimer = null;
-let allLogs = [], albumCache = [];
+let allLogs = [], albumCache = [], albumCounts = null;
 
 /* ---------------- helpers ---------------- */
 function esc(v){ const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML; }
@@ -484,12 +500,21 @@ async function loadCategoryStats(categories){
 async function loadRecent(){
   const box = document.getElementById('recent');
   try {
-    const rows = await api('/api/albums');
-    const done = rows.filter(a => a.episode_count > 0 && (a.done_count || 0) >= a.episode_count)
-                     .sort((a, b) => String(b.last_checked_at || '').localeCompare(String(a.last_checked_at || '')))
-                     .slice(0, 6);
-    if (!done.length) { box.innerHTML = '<div class="empty"><span class="big">📺</span>还没有完整下载的专辑</div>'; return; }
-    box.innerHTML = done.map(a => `
+    // 只看「有下载的」，按最近下载时间排——之前是过滤「站点标记完结且
+    // 下全」再取前 6 条，导致在追的剧、没标完结的剧全都看不见。
+    const rows = await api('/api/albums?status=downloaded&sort=downloaded&limit=12');
+    if (!rows.length) { box.innerHTML = '<div class="empty"><span class="big">📺</span>还没有下载过任何专辑</div>'; return; }
+    box.innerHTML = rows.map(a => {
+      const total = a.episode_count || 0;
+      const done = a.done_count || 0;
+      const complete = total > 0 && done >= total;
+      const stateTag = a.failed_count
+        ? '<span class="tag tag-failed">有失败</span>'
+        : complete
+          ? `<span class="tag tag-done">${a.ended ? '✅ 已完成' : '已下全'}</span>`
+          : '<span class="tag tag-ongoing">⏳ 未下全</span>';
+      const size = a.done_bytes ? `${(a.done_bytes / 1024 / 1024 / 1024).toFixed(1)} GB` : '';
+      return `
       <div class="album-item" style="margin-bottom:8px" onclick="jumpToAlbum(${a.id})">
         <img class="cover" loading="lazy" src="/api/albums/${a.id}/poster" alt=""
              onerror="this.outerHTML='&lt;div class=&quot;cover ph&quot;&gt;🍊&lt;/div&gt;'">
@@ -497,13 +522,24 @@ async function loadRecent(){
           <div class="album-title">${esc(a.title)}</div>
           <div class="album-meta">
             <span class="tag tag-mute">${esc(a.category)}</span>
-            <span>${a.done_count}/${a.episode_count} 集</span>
-            <span class="tag tag-done">已完成</span>
+            <span>${done}/${total || done} 集</span>
+            ${stateTag}
+            ${size ? `<span class="sync-meta">${size}</span>` : ''}
           </div>
         </div>
-        <div class="album-right"><div class="sync-meta">${esc(relTime(a.last_checked_at))}</div></div>
-      </div>`).join('');
+        <div class="album-right"><div class="sync-meta">${esc(relTime(a.last_done_at || a.last_checked_at))}</div></div>
+      </div>`;
+    }).join('');
   } catch(e) { box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+}
+
+function gotoAllDownloaded(){
+  document.querySelector('.tab[data-page="albums"]')?.click();
+  const sel = document.getElementById('filter-status');
+  if (sel){ sel.value = 'downloaded'; }
+  const sort = document.getElementById('filter-sort');
+  if (sort){ sort.value = 'downloaded'; }
+  loadAlbums();
 }
 
 function jumpToAlbum(id){
@@ -530,16 +566,47 @@ document.getElementById('filter-search').addEventListener('input', () => {
 });
 document.getElementById('filter-category').addEventListener('change', loadAlbums);
 document.getElementById('filter-status').addEventListener('change', loadAlbums);
+document.getElementById('filter-sort').addEventListener('change', loadAlbums);
+
+async function loadCounts(){
+  const params = new URLSearchParams();
+  const cat = document.getElementById('filter-category').value;
+  const search = document.getElementById('filter-search').value.trim();
+  if (cat) params.set('category', cat);
+  if (search) params.set('search', search);
+  try {
+    const c = await api('/api/albums/counts?' + params.toString());
+    albumCounts = c;
+    renderAlbumCounts();
+  } catch(e) { /* 计数失败不影响主列表 */ }
+}
+
+function renderAlbumCounts(){
+  const c = albumCounts;
+  if (!c) return;
+  const parts = [
+    `共 ${c.total} 部`,
+    `<strong style="color:#4ade80">已下全 ${c.completed}</strong>`,
+    `有下载 ${c.downloaded}`,
+    `未下载 ${c.empty}`,
+    c.failed ? `<span style="color:#fca5a5">有失败 ${c.failed}</span>` : '',
+    c.subscribed ? `订阅 ${c.subscribed}` : '',
+  ].filter(Boolean);
+  document.getElementById('album-count').innerHTML = parts.join(' · ');
+}
 
 async function loadAlbums(){
   if (currentAlbumId !== null) return;
   const params = new URLSearchParams();
   const cat = document.getElementById('filter-category').value;
   const status = document.getElementById('filter-status').value;
+  const sort = document.getElementById('filter-sort').value;
   const search = document.getElementById('filter-search').value.trim();
   if (cat) params.set('category', cat);
   if (status) params.set('status', status);
   if (search) params.set('search', search);
+  if (sort && sort !== 'recent') params.set('sort', sort);
+  loadCounts();
 
   const list = document.getElementById('album-list');
   try {
@@ -559,12 +626,17 @@ async function loadAlbums(){
       const doneW = shown ? Math.min(100, done / shown * 100) : 0;
       const badW = shown ? Math.min(100 - doneW, failed / shown * 100) : 0;
       const complete = total > 0 && done >= total;
+      // 状态标签：把「已下载」和「已完成」区分开——站点标记完结且下全了
+      // 才是「已完成」，只是集数够了算「已下全」，避免让人误以为整部剧结束。
       let tag = '<span class="tag tag-ongoing">未下载</span>';
       if (failed > 0) tag = '<span class="tag tag-failed">有失败</span>';
-      else if (complete && a.ended) tag = '<span class="tag tag-done">已完成</span>';
+      else if (complete && a.ended) tag = '<span class="tag tag-done">✅ 已完成</span>';
       else if (complete) tag = '<span class="tag tag-done">已下全</span>';
-      else if (!done && a.subscribed) tag = '<span class="tag tag-ongoing">待下载</span>';
+      else if (done > 0) tag = '<span class="tag tag-ongoing">⏳ 未下全</span>';
+      else if (a.subscribed) tag = '<span class="tag tag-ongoing">待下载</span>';
       const subBadge = a.subscribed ? '<span class="tag tag-sub">⭐ 订阅</span>' : '';
+      const sizeBadge = a.done_bytes
+        ? `<span class="sync-meta">${(a.done_bytes / 1024 / 1024 / 1024).toFixed(1)} GB</span>` : '';
       return `
         <div class="album-item" onclick="showDetail(${a.id})">
           <img class="cover" loading="lazy" src="/api/albums/${a.id}/poster" alt=""
@@ -576,7 +648,8 @@ async function loadAlbums(){
               <span>${done}/${total || shown} 集</span>
               ${tag}
               ${subBadge}
-              <span class="sync-meta">${esc(relTime(a.last_checked_at))}</span>
+              ${sizeBadge}
+              <span class="sync-meta">${esc(relTime(a.last_done_at || a.last_checked_at))}</span>
             </div>
           </div>
           <div class="album-right" onclick="event.stopPropagation()">
