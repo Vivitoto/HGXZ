@@ -1,17 +1,14 @@
 {
   "site": {
-    "base_url": "https://huangguoai.com",
+    "base_url": "https://nju.hdylxmbk.cc",
     "backup_urls": [
-      "https://l5f9m.rxzfszht.cc",
-      "https://blolhh.rxzfszht.cc",
-      "https://mxz58.rxzfszht.cc",
-      "https://owfv.rxzfszht.cc",
-      "https://zd43td.rxzfszht.cc",
-      "https://qp0h.rxzfszht.cc",
-      "https://olci.rxzfszht.cc",
-      "https://j5rs.rxzfszht.cc",
-      "https://lhsb.rxzfszht.cc"
+      "https://d2f1636icqru0f.cloudfront.net",
+      "https://fdu.dfyywnzli.cc",
+      "https://huangguodrama.io"
     ],
+    "publish_page": "https://huangguoai.pages.dev/publish.js",
+    "auto_discover": true,
+    "manual_override": false,
     "request_interval": 2,
     "timeout": 30,
     "categories": [

@@ -10,7 +10,7 @@ import random
 import time
 
 from .edge_crypto import EdgeChannel
-from .core import cover_relative_path, signed_cover_url
+from .core import WEBP_HOSTS, cover_paths, webp_cover_url
 
 
 LOG = logging.getLogger(__name__)
@@ -131,6 +131,26 @@ class HuangguoClient:
     def get_text(self, path: str) -> str:
         return self._request('GET', path).decode('utf-8', errors='replace')
 
+    def replace_urls(self, base_url: str, backup_urls: list[str] | None = None) -> None:
+        """热替换站点域名列表，供 WebUI 手动修改或发布页自动更新调用。
+
+        换域名必须重置阶梯切换状态：旧域名上的「已稳定」和备用计数对新域名
+        没有意义，否则新域名会被误判成连续成功过而跳过故障切换。
+        """
+        urls = [base_url, *(backup_urls or [])]
+        cleaned = list(dict.fromkeys(u.rstrip('/') for u in urls if u and u.strip()))
+        if not cleaned:
+            raise ValueError('at least one site base URL is required')
+        self.base_urls = cleaned
+        self.base_url = cleaned[0]
+        self._streak = 0
+        self._base_stable = False
+        self._backup_requests = 0
+        # 加密通道是按主机握手的，域名换了旧会话就不能再用。
+        self._edge.reset()
+        LOG.warning('站点域名已切换，当前使用: %s（备用 %d 个）',
+                    self.base_url, len(cleaned) - 1)
+
     def get_bytes(self, url: str) -> bytes:
         return self._request('GET', url)
 
@@ -238,12 +258,12 @@ class HuangguoClient:
             headers['x-cdn-app'] = app
         return headers
 
-    def cover_url(self, album_id: int) -> str:
-        """取封面地址：优先用详情页里的签名 CDN 直链。
+    def cover_url(self, album_id: int, host: str = '') -> str:
+        """取详情页封面的可下载 WebP 地址，避开恒为空的签名直链。
 
-        ``POST /api/media/covers`` 现在恒返回 400（{"error":"请求无法处理"}），
-        该接口已经不可用，因此退回详情页解析出来的 pic.drleao.cn 签名链。
-        封面内容是 AES-128-CBC 加密的 JPEG，由 cover.write_cover 解密。
+        ``host`` 由调用方从 ImageHostPool 传入，一次任务内保持不变。早先这里
+        自己轮流探测候选主机，结果是同一批封面在不同域名之间来回跳，还把每张
+        图都下载了两遍（探测一次 + 真正写入一次）。
         """
         try:
             html = self.get_text(f'/video/{int(album_id)}/')
@@ -260,6 +280,10 @@ class HuangguoClient:
             if not html:
                 LOG.warning('album=%s cover detail fetch failed: %s', album_id, error)
                 return ''
-        # 详情页里有十几张图（首屏推荐位 + 相关推荐），必须用 data-history
-        # 里本剧封面的相对路径去精确匹配，否则抓到的是别人的封面。
-        return signed_cover_url(html, cover_relative_path(html))
+        # 只拼地址不探测：可用性由 ImageHostPool 在任务开始时统一判定，
+        # 这里再试探一次等于把每张封面下载两遍。
+        for relative in cover_paths(html):
+            url = webp_cover_url(relative, host or WEBP_HOSTS[0])
+            if url:
+                return url
+        return ''

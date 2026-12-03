@@ -1,0 +1,1 @@
+define({"imgEnabled":false,"imgAuthKey":"","imgAuthValue":"","app":"150","webp":{"enabled":true,"base":"https://new2.qnlycc.cn","hosts":["pic.qnlycc.cn","new.qnlycc.cn","image.qnlycc.cn","pic.aluxvl.cn","huangguoai.com"]}});

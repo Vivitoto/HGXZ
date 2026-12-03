@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from html import unescape
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
 from xml.etree.ElementTree import Element, SubElement, ElementTree, indent
 import json
 import logging
@@ -14,6 +15,7 @@ from urllib.error import HTTPError
 LOG = logging.getLogger('HGXZ')
 
 ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[huangguo-(\d+)\]$')
+WEBP_HOSTS = ('https://image.qnlycc.cn',)
 
 
 @dataclass
@@ -28,6 +30,9 @@ class Album:
     ended: bool
     cover_url: str
     score: float = 0.0
+    premiered: str = ''
+    language: str = ''
+    content_rating: str = ''
 
 
 @dataclass
@@ -204,6 +209,34 @@ def _meta(source: str, key: str, attr: str = 'name') -> str:
     return unescape(match.group(1)).strip() if match else ''
 
 
+def _json_ld_nodes(source: str) -> list[dict]:
+    nodes: list[dict] = []
+    for raw in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', source, re.I | re.S):
+        try:
+            payload = json.loads(unescape(raw))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            graph = payload.get('@graph')
+            candidates = graph if isinstance(graph, list) else [graph] if isinstance(graph, dict) else [payload]
+        elif isinstance(payload, list):
+            candidates = payload
+        else:
+            candidates = []
+        nodes.extend(node for node in candidates if isinstance(node, dict))
+    return nodes
+
+
+def _json_ld_series(source: str) -> dict:
+    return next((node for node in _json_ld_nodes(source)
+                 if node.get('@type') == 'TVSeries'), {})
+
+
+def _json_ld_video(source: str) -> dict:
+    return next((node for node in _json_ld_nodes(source)
+                 if node.get('@type') == 'VideoObject'), {})
+
+
 _COVER_HOST_HINT = re.compile(r'data-src=["\'](https?://[^"\']+\.(?:jpe?g|png|webp)[^"\']*)["\']', re.I)
 
 
@@ -231,6 +264,45 @@ def signed_cover_url(source: str, relative: str = '') -> str:
     return candidates[0]
 
 
+def cover_paths(source: str) -> list[str]:
+    paths: list[str] = []
+    history_match = re.search(r'<body[^>]+data-history=(["\'])(.*?)\1', source, re.I | re.S)
+    if history_match:
+        try:
+            history = json.loads(unescape(history_match.group(2)))
+        except json.JSONDecodeError:
+            history = {}
+        cover = str(history.get('cover') or '').strip()
+        match = re.search(r'(/upload(?:_01)?/[^"\'?#]+)', cover, re.I)
+        if match:
+            paths.append(match.group(1))
+    values = re.findall(r'\b(?:data-src|poster)=["\']([^"\']+)["\']', source, re.I)
+    values += re.findall(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', source, re.I)
+    values += re.findall(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image', source, re.I)
+    for value in values:
+        match = re.search(r'(/upload(?:_01)?/[^"\'?#]+)', unescape(value), re.I)
+        if match and match.group(1) not in paths:
+            paths.append(match.group(1))
+    return paths
+
+
+def webp_cover_url(relative: str, host: str = WEBP_HOSTS[0]) -> str:
+    value = (relative or '').strip()
+    if not value:
+        return ''
+    if value.startswith(('http://', 'https://')):
+        value = urlsplit(value).path
+    if not value.startswith('/'):
+        value = '/' + value
+    if not re.search(r'/upload(?:_01)?/', value, re.I):
+        return ''
+    if value.lower().endswith('.webp'):
+        return host.rstrip('/') + value
+    if not re.search(r'\.(?:jpe?g|png|bmp)$', value, re.I):
+        return ''
+    return host.rstrip('/') + value + '.webp'
+
+
 def parse_detail_html(album_id: int, category: str, source: str) -> Album:
     # Capture the attribute up to its matching quote: the payload may be
     # HTML-escaped (&quot;) or contain raw quotes of the other kind.
@@ -246,10 +318,13 @@ def parse_detail_html(album_id: int, category: str, source: str) -> Album:
     if not title:
         raw_title = re.search(r'<title[^>]*>(.*?)</title>', source, re.I | re.S)
         title = unescape(raw_title.group(1)).split(' - ')[0].strip() if raw_title else ''
-    plot = _meta(source, 'description') or str(history.get('desc') or '')
-    # og:image 指向 expose.eisees.com，该域名已连不通（直连超时）；
-    # 详情页 <img data-src> 上的 pic.drleao.cn 签名链才是活的封面源。
-    # history.cover 带本剧封面的相对路径，用它精确匹配，避免抓到首屏推荐位那部剧的图。
+    series = _json_ld_series(source)
+    video = _json_ld_video(source)
+    plot = str(history.get('desc') or '').strip() or _meta(source, 'description')
+    # 页面把简介末尾的截断省略号混进正文；去掉它，避免下游把完整简介误判为截断。
+    plot = plot.rstrip('…').rstrip()
+    # og:image 和签名 data-src 经常返回空内容；保留相对路径匹配逻辑，
+    # 让新的 WebP 下载链路能从 history.cover 精确找到本剧封面。
     cover = signed_cover_url(source, str(history.get('cover') or '')) \
         or _meta(source, 'og:image', 'property')
     # A real detail page always carries at least one of these structures. When
@@ -259,22 +334,34 @@ def parse_detail_html(album_id: int, category: str, source: str) -> Album:
         raise ValueError(
             f'album {album_id}: detail page has no recognizable metadata '
             '(blocked by anti-bot or site layout changed)')
-    tags = [x.strip() for x in str(history.get('tags') or '').split(',') if x.strip()]
+    actual_category = str(history.get('cat') or category).strip()
+    genre = series.get('genre')
+    if isinstance(genre, list):
+        tags = [str(x).strip() for x in genre if str(x).strip()]
+        tags = [tag for tag in tags if tag not in {actual_category, 'AI成人短剧', 'AI成人漫剧'}]
+    else:
+        tags = [x.strip() for x in str(history.get('tags') or '').split(',') if x.strip()]
     episode_label = str(history.get('episode') or '')
     if not numbers:
         numbers = [int(x) for x in re.findall(r'(?:更新至|全)\s*(\d+)\s*集', episode_label)]
     episode_count = max(numbers, default=1)
     ended = bool(re.search(r'全\s*\d+\s*集|已完结|完结', episode_label))
     # 封面路径形如 /upload_01/xiao/20260929/xxx.jpeg，日期在倒数第二段。
-    year_match = re.search(r'/upload[^/]*/[^/]*/(20\d{2})\d{4}/', cover) or re.search(r'/(20\d{2})\d{4}/', cover)
-    year = int(year_match.group(1)) if year_match else 0
-    actual_category = str(history.get('cat') or category).strip()
+    start_date = str(series.get('startDate') or '').strip()
+    year = int(start_date[:4]) if re.match(r'^20\d{2}-\d{2}-\d{2}', start_date) else 0
+    if not year:
+        year_match = re.search(r'/upload[^/]*/[^/]*/(20\d{2})\d{4}/', cover) or re.search(r'/(20\d{2})\d{4}/', cover)
+        year = int(year_match.group(1)) if year_match else 0
+    language = str(series.get('inLanguage') or '').strip()
+    content_rating = str(video.get('contentRating') or '').strip()
     try:
         score = float(str(history.get('score') or 0).strip())
     except ValueError:
         score = 0.0
     return Album(album_id, actual_category, title or f'huangguo-{album_id}', plot,
-                 year, tags, episode_count, ended, cover, score)
+                 year, tags, episode_count, ended, cover, score,
+                 start_date[:10] if re.match(r'^\d{4}-\d{2}-\d{2}', start_date) else '',
+                 language, content_rating)
 
 
 def _write_xml(path: Path, root: Element) -> None:
@@ -300,6 +387,12 @@ def write_tvshow_nfo(path: Path, album: Album) -> None:
     _sub(root, 'originaltitle', album.title)
     _sub(root, 'sorttitle', album.title)
     _sub(root, 'plot', album.plot)
+    if album.premiered:
+        _sub(root, 'premiered', album.premiered)
+    if album.language:
+        _sub(root, 'language', album.language)
+    if album.content_rating:
+        _sub(root, 'mpaa', album.content_rating)
     if album.year:
         _sub(root, 'year', album.year)
     _sub(root, 'status', 'Ended' if album.ended else 'Continuing')
@@ -324,6 +417,8 @@ def write_episode_nfo(path: Path, album: Album, episode: Episode) -> None:
     _sub(root, 'season', 1)
     _sub(root, 'episode', episode.number)
     _sub(root, 'plot', episode.plot or album.plot)
+    if album.premiered:
+        _sub(root, 'aired', album.premiered)
     _sub(root, 'studio', '黄果短剧')
     uid = SubElement(root, 'uniqueid', {'type': 'huangguoai', 'default': 'true'})
     uid.text = f'{album.id}-{episode.number}'

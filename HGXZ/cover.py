@@ -19,6 +19,9 @@ def _strip_no_padding_fill(data: bytes) -> bytes:
     if data.startswith(b'\x89PNG\r\n\x1a\n'):
         end = data.rfind(b'IEND\xaeB`\x82')
         return data[:end + 8] if end >= 0 else data
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        size = int.from_bytes(data[4:8], 'little') + 8
+        return data[:size] if 8 < size <= len(data) else data
     return data.rstrip(b'\x00\n\r')
 
 

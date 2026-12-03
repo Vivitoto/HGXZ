@@ -211,6 +211,19 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   .log-box{font-size:.72em}
   .log-line .ts{display:none}
 }
+
+/* 站点域名面板：沿用页面已有的卡片与输入控件，只补必要的排布样式 */
+.domain-status{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.domain-flag{font-size:.72em;padding:3px 8px;border-radius:999px;
+  background:rgba(255,255,255,.06);color:var(--text2)}
+.domain-flag.manual{background:rgba(255,170,0,.16);color:#ffb020}
+.domain-flag.auto{background:rgba(80,180,255,.14);color:#5ab4ff}
+.domain-editor{display:flex;flex-direction:column;gap:6px;margin-top:16px;
+  padding-top:14px;border-top:1px solid rgba(255,255,255,.07)}
+.domain-label{font-size:.74em;color:var(--text3)}
+.domain-textarea{resize:vertical;min-height:96px;font-family:ui-monospace,monospace;
+  font-size:.76em;line-height:1.5}
+.domain-actions{display:flex;gap:8px;margin-top:4px}
 </style>
 </head>
 <body>
@@ -304,6 +317,30 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 
   <!-- ================= Settings ================= -->
   <div class="page" id="page-settings">
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">🌐 站点域名</div>
+        <div class="card-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-domain-test">测试全部</button>
+          <button class="btn btn-ghost btn-sm" id="btn-domain-discover">立即发现</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="domain-status" id="domain-status"></div>
+        <dl class="kv" id="domain-kv"><dt>加载中…</dt></dl>
+        <div class="domain-editor">
+          <label class="domain-label">主站地址</label>
+          <input type="text" class="input" id="domain-base" placeholder="https://example.com">
+          <label class="domain-label">备用地址（每行一个）</label>
+          <textarea class="input domain-textarea" id="domain-backups" rows="5"
+                    placeholder="https://backup1.example.com&#10;https://backup2.example.com"></textarea>
+          <div class="domain-actions">
+            <button class="btn btn-primary btn-sm" id="btn-domain-save">保存</button>
+            <button class="btn btn-ghost btn-sm" id="btn-domain-auto">恢复自动</button>
+          </div>
+        </div>
+      </div>
+    </div>
     <div class="card">
       <div class="card-head"><div class="card-title">⚙️ 运行参数（只读）</div></div>
       <div class="card-body"><dl class="kv" id="settings-kv"><dt>加载中…</dt></dl></div>
@@ -788,7 +825,114 @@ async function loadSettings(){
   } catch(e) {
     dl.innerHTML = `<dt>加载失败</dt><dd>${esc(e.message)}</dd>`;
   }
+  loadDomains();
 }
+
+/* ---------------- site domains ---------------- */
+let domainState = {};
+
+async function loadDomains(){
+  const kv = document.getElementById('domain-kv');
+  const status = document.getElementById('domain-status');
+  try {
+    const d = await api('/api/site/domains');
+    domainState = d;
+    const disc = d.discovery || {};
+    if (d.manual_override){
+      status.innerHTML = '<span class="domain-flag manual">🔒 手动锁定中，自动发现不会覆盖</span>';
+    } else {
+      status.innerHTML = '<span class="domain-flag auto">🔄 自动跟随发布页</span>';
+    }
+    if (disc.running){
+      status.innerHTML += ' <span class="domain-flag auto">发现进行中…</span>';
+    } else if (disc.last_run){
+      const r = disc.last_result || {};
+      const okText = r.ok ? `发现 ${r.alive}/${r.probed} 可用` : `发现失败：${esc(r.error || '')}`;
+      status.innerHTML += ` <span class="domain-flag">上次 ${esc(disc.last_run)} · ${okText}</span>`;
+    }
+    kv.innerHTML = `
+      <dt>当前主站</dt><dd>${esc(d.base_url)}</dd>
+      <dt>备用数量</dt><dd>${(d.base_urls || []).length - 1}</dd>
+      <dt>发布页</dt><dd>${esc(d.publish_page || '-')}</dd>`;
+    const base = document.getElementById('domain-base');
+    const backups = document.getElementById('domain-backups');
+    if (base && !base.dataset.touched) base.value = d.base_url || '';
+    if (backups && !backups.dataset.touched) backups.value = (d.base_urls || []).slice(1).join('\n');
+  } catch(e) {
+    kv.innerHTML = `<dt>加载失败</dt><dd>${esc(e.message)}</dd>`;
+  }
+}
+
+function readDomainForm(){
+  const base = (document.getElementById('domain-base').value || '').trim();
+  const backups = (document.getElementById('domain-backups').value || '')
+    .split('\n').map(s => s.trim()).filter(Boolean);
+  return { base_url: base, backup_urls: backups };
+}
+
+async function saveDomains(manualOverride){
+  const form = readDomainForm();
+  if (!form.base_url){
+    toast('请填写主站地址', 'error');
+    return;
+  }
+  try {
+    await api('/api/site/domains', {
+      method: 'PUT',
+      body: JSON.stringify({ ...form, manual_override: manualOverride }),
+    });
+    toast(manualOverride ? '已保存并锁定为手动' : '已恢复自动', 'ok');
+    document.getElementById('domain-base').dataset.touched = '';
+    document.getElementById('domain-backups').dataset.touched = '';
+    loadDomains();
+  } catch(e) {
+    toast('保存失败：' + e.message, 'error');
+  }
+}
+
+async function testDomains(){
+  const kv = document.getElementById('domain-kv');
+  const form = readDomainForm();
+  const urls = [form.base_url, ...form.backup_urls].filter(Boolean);
+  if (!urls.length){ toast('没有可测试的域名', 'error'); return; }
+  kv.innerHTML = '<dt>测试中…</dt><dd>正在并发探测</dd>';
+  try {
+    const r = await api('/api/site/domains/test', {
+      method: 'POST',
+      body: JSON.stringify({ urls }),
+    });
+    kv.innerHTML = (r.results || []).map(item => {
+      const mark = item.ok ? '✅' : '❌';
+      const detail = item.ok ? `${item.elapsed_ms} ms`
+        : esc(item.error || ('HTTP ' + item.status));
+      return `<dt>${mark} ${esc(item.url)}</dt><dd>${detail}</dd>`;
+    }).join('') || '<dt>无结果</dt><dd>-</dd>';
+  } catch(e) {
+    kv.innerHTML = `<dt>测试失败</dt><dd>${esc(e.message)}</dd>`;
+  }
+}
+
+async function discoverDomains(){
+  try {
+    await api('/api/site/domains/discover', { method: 'POST' });
+    toast('已开始从发布页发现域名', 'ok');
+    setTimeout(loadDomains, 1500);
+    setTimeout(loadDomains, 6000);
+    setTimeout(loadDomains, 15000);
+  } catch(e) {
+    toast('触发失败：' + e.message, 'error');
+  }
+}
+
+document.addEventListener('input', ev => {
+  if (ev.target.id === 'domain-base' || ev.target.id === 'domain-backups'){
+    ev.target.dataset.touched = '1';
+  }
+});
+document.getElementById('btn-domain-save')?.addEventListener('click', () => saveDomains(true));
+document.getElementById('btn-domain-auto')?.addEventListener('click', () => saveDomains(false));
+document.getElementById('btn-domain-test')?.addEventListener('click', testDomains);
+document.getElementById('btn-domain-discover')?.addEventListener('click', discoverDomains);
 
 /* ---------------- polling ---------------- */
 let wasRunning = false;

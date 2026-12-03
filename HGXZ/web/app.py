@@ -22,6 +22,10 @@ _cover_cache_dir: Path | None = None
 _log_buffer: LogBuffer | None = None
 _archiver_ref: list = []
 _sync_status: dict = {'running': False, 'last_sync': None, 'last_error': None}
+# 域名发现独立的状态位：它和同步是两件事，不该抢 _sync_status，
+# 否则界面会在「正在发现域名」时显示成「正在同步」。
+_discovery_status: dict = {'running': False, 'last_run': None,
+                           'last_error': None, 'last_result': None}
 # 定时同步独占：它扫全站并写库，不该和手动下载抢带宽。
 _sync_lock = Lock()
 # 手动下载按专辑 id 上锁：不同剧可以并行，同一部剧重复点击仍被挡住，
@@ -284,6 +288,121 @@ def create_app() -> FastAPI:
     @app.get('/api/sync-status')
     async def sync_status():
         return _sync_status
+
+    # -- 站点域名管理 ---------------------------------------------------
+    @app.get('/api/site/domains')
+    async def get_domains():
+        """当前域名配置与发现状态。"""
+        if not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        archiver = _archiver_ref[0]
+        site = archiver.config.get('site', {})
+        return {
+            'base_url': archiver.client.base_url,
+            'base_urls': list(archiver.client.base_urls),
+            'manual_override': bool(site.get('manual_override')),
+            'publish_page': site.get('publish_page', ''),
+            'auto_discover': site.get('auto_discover', True),
+            'discovery': _discovery_status,
+        }
+
+    @app.put('/api/site/domains')
+    async def put_domains(payload: dict):
+        """手动设置站点域名。
+
+        手动改过就置 manual_override，自动发现不再覆盖；用户在界面上点
+        「恢复自动」才会清掉，避免今天手动救急、明天又被自动流程顶回去。
+        """
+        if not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        archiver = _archiver_ref[0]
+
+        base_url = str(payload.get('base_url') or '').strip()
+        backups = payload.get('backup_urls') or []
+        if not isinstance(backups, list):
+            return JSONResponse({'error': 'backup_urls 必须是数组'}, 400)
+
+        def _bad(url: str) -> bool:
+            return not url.startswith(('http://', 'https://'))
+
+        if not base_url or _bad(base_url):
+            return JSONResponse({'error': 'base_url 必须以 http:// 或 https:// 开头'}, 400)
+        for url in backups:
+            if not isinstance(url, str) or not url.strip() or _bad(url.strip()):
+                return JSONResponse({'error': f'备用域名非法: {url!r}'}, 400)
+
+        manual = bool(payload.get('manual_override', True))
+        site = archiver.config.setdefault('site', {})
+        previous = site.get('base_url')
+        site['base_url'] = base_url.rstrip('/')
+        site['backup_urls'] = [u.strip().rstrip('/') for u in backups if u.strip()]
+        site['manual_override'] = manual
+        try:
+            archiver.client.replace_urls(site['base_url'], site['backup_urls'])
+            archiver._write_config(Path('/config/config.json'))
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({'error': f'应用失败: {exc}'}, 500)
+        LOG.warning('域名已手动修改: %s -> %s（手动锁定=%s）',
+                    previous, site['base_url'], manual)
+        return {
+            'base_url': archiver.client.base_url,
+            'base_urls': list(archiver.client.base_urls),
+            'manual_override': manual,
+        }
+
+    @app.post('/api/site/domains/test')
+    async def test_domains(payload: dict | None = None):
+        """并发探测一组域名，不修改任何配置。"""
+        if not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        archiver = _archiver_ref[0]
+        body = payload or {}
+        urls = body.get('urls')
+        if urls is None:
+            # 没传就测当前配置里的，方便界面点一下看全貌
+            urls = list(archiver.client.base_urls)
+        if not isinstance(urls, list):
+            return JSONResponse({'error': 'urls 必须是数组'}, 400)
+        cleaned = [str(u).strip() for u in urls if str(u).strip()]
+        if not cleaned:
+            return JSONResponse({'error': 'urls 不能为空'}, 400)
+        from ..publisher import probe_sites
+        return {'results': probe_sites(cleaned)}
+
+    @app.post('/api/site/domains/discover')
+    async def discover_domains():
+        """手动触发一次发布页发现。"""
+        if not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        if _discovery_status.get('running'):
+            return JSONResponse({'error': '发现正在进行中'}, 409)
+        archiver = _archiver_ref[0]
+
+        def work():
+            import datetime
+            _discovery_status['running'] = True
+            _discovery_status['last_error'] = None
+            try:
+                result = archiver.refresh_site_urls(
+                    Path('/config/config.json'), force=True)
+                _discovery_status['last_result'] = {
+                    'ok': result.get('ok'), 'base_url': result.get('base_url'),
+                    'alive': result.get('alive'), 'probed': result.get('probed'),
+                    'error': result.get('error'),
+                }
+                if not result.get('ok'):
+                    _discovery_status['last_error'] = result.get('error')
+            except Exception as exc:  # noqa: BLE001
+                _discovery_status['last_error'] = str(exc)
+                LOG.exception('域名发现失败: %s', exc)
+            finally:
+                _discovery_status['running'] = False
+                _discovery_status['last_run'] = datetime.datetime.now().strftime(
+                    '%Y-%m-%d %H:%M:%S')
+
+        import threading
+        threading.Thread(target=work, daemon=True, name='domain-discover').start()
+        return {'status': 'started'}
 
     @app.websocket('/ws/logs')
     async def ws_logs(websocket: WebSocket):

@@ -88,7 +88,8 @@ def refresh(archiver: Archiver, *, dry_run: bool = False,
             continue
         album = Album(detail.id, bucket['name'], detail.title, detail.plot,
                       detail.year, detail.tags, detail.episode_count,
-                      detail.ended, detail.cover_url, detail.score)
+                      detail.ended, detail.cover_url, detail.score,
+                      detail.premiered, detail.language, detail.content_rating)
 
         if needs_nfo:
             try:
