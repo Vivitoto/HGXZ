@@ -20,7 +20,7 @@ from .cover import valid_cover, write_cover
 from .site import HuangguoClient
 from .state import StateDB
 from .imagehost import ImageHostPool
-from .publisher import fetch_cdn_config
+from .publisher import PLAYBACK_SAMPLE, fetch_cdn_config
 
 LOG = logging.getLogger('HGXZ')
 
@@ -81,6 +81,24 @@ class Archiver:
     def close(self):
         self.state.close()
 
+    def _sample_episode(self) -> tuple[int, int] | None:
+        """挑一部剧的一集做播放接口探测样本。
+
+        优先用库里已下载过的——它一定存在且通常还在架上；没有历史记录时
+        退回探测用的固定样本。拿不到就返回 None，此时域名探测只看首页。
+        """
+        try:
+            rows = self.state.all_albums(status='downloaded', limit=5)
+        except Exception:  # noqa: BLE001
+            rows = []
+        for row in rows:
+            album_id = row.get('id')
+            if album_id:
+                return (int(album_id), 1)
+        # 库里还没有任何下载记录时用一个固定样本；它不存在也不影响，
+        # 探测失败会自动退回「只看首页」的判定。
+        return (PLAYBACK_SAMPLE[0], PLAYBACK_SAMPLE[1])
+
     def refresh_site_urls(self, config_path: Path | None = None,
                           *, force: bool = False,
                           current_ok: bool = True) -> dict:
@@ -104,7 +122,8 @@ class Archiver:
             return {'skipped': True, 'reason': 'current_url_healthy'}
 
         from .publisher import PUBLISH_JS_URL, discover
-        result = discover(site.get('publish_page') or PUBLISH_JS_URL)
+        result = discover(site.get('publish_page') or PUBLISH_JS_URL,
+                          sample_episode=self._sample_episode())
         if not result.get('ok'):
             LOG.warning('站点域名自动发现失败，保留现有配置: %s', result.get('error'))
             return result

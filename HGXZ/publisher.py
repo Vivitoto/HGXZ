@@ -37,6 +37,11 @@ MAX_CANDIDATES = 12
 PROBE_TIMEOUT = 8.0
 PROBE_WORKERS = 8
 
+# 播放接口探测的兜底样本：优先用库里已下载的剧，没有历史记录时用这部。
+# 17123 是首次接入时的验证剧目，长期存在；真被下架了也没关系——探测会
+# 退回「只看首页」的判定，不会误杀所有域名。
+PLAYBACK_SAMPLE = (17123, 1)
+
 
 def _fetch(url: str, timeout: float = 20.0, attempts: int = 8) -> str:
     """抓发布页脚本。
@@ -158,11 +163,16 @@ def build_candidates(parsed: dict, limit: int = MAX_CANDIDATES) -> list[str]:
     return candidates[:limit]
 
 
-def _probe_site(url: str, attempts: int = 3) -> dict:
+def _probe_site(url: str, attempts: int = 3,
+                sample_episode: tuple[int, int] | None = None) -> dict:
     """探测一个站地址是否真的在服务。
 
     打站点首页而不是 ``/video/1/``：小 id 的剧未必存在，用固定 id 会把
     健康的站点误判成 404。首页则一定存在。
+
+    光看首页不够——首页、详情页、封面全都正常，播放接口却返回 404 的域名
+    真的存在过。下完一轮才发现播不了，等于白跑一整趟同步。所以这里多做
+    一步：拿一部固定的测试剧调 playback 接口，通了才算真正可用。
 
     单次尝试不可信——这批域名背后是同一套边缘节点，TLS 抖动会让单次请求
     随机失败。所以每台试 ``attempts`` 次，成功一次即算可用；延迟取成功的
@@ -170,7 +180,7 @@ def _probe_site(url: str, attempts: int = 3) -> dict:
     """
     best: dict | None = None
     result: dict = {'url': url, 'ok': False, 'status': 0, 'elapsed_ms': 0,
-                    'error': 'not probed'}
+                    'error': 'not probed', 'playable': None}
     for attempt in range(attempts):
         started = time.monotonic()
         request = Request(urljoin(url, './'), headers={'User-Agent': _USER_AGENT})
@@ -181,40 +191,74 @@ def _probe_site(url: str, attempts: int = 3) -> dict:
         except HTTPError as error:
             result = {'url': url, 'ok': False, 'status': error.code,
                       'elapsed_ms': int((time.monotonic() - started) * 1000),
-                      'error': f'HTTP {error.code}'}
+                      'error': f'HTTP {error.code}', 'playable': None}
         except (URLError, TimeoutError, ConnectionError, OSError) as error:
             result = {'url': url, 'ok': False, 'status': 0,
                       'elapsed_ms': int((time.monotonic() - started) * 1000),
-                      'error': f'{type(error).__name__}: {error}'}
+                      'error': f'{type(error).__name__}: {error}', 'playable': None}
         else:
             elapsed = int((time.monotonic() - started) * 1000)
             ok = status == 200 and len(body) >= 1024
             result = {'url': url, 'ok': ok, 'status': status,
                       'elapsed_ms': elapsed,
-                      'error': '' if ok else f'short body ({len(body)} bytes)'}
-        if result['ok'] and (best is None or result['elapsed_ms'] < best['elapsed_ms']):
+                      'error': '' if ok else f'short body ({len(body)} bytes)',
+                      'playable': None}
+        if result['ok']:
             best = result
-        if best is not None:
             break
         if attempt < attempts - 1:
             time.sleep(0.4)
-    if best is not None:
-        return best
-    return result
+
+    probe = best if best is not None else result
+    if probe['ok'] and sample_episode:
+        album_id, episode = sample_episode
+        playable, detail = _probe_playback(url, album_id, episode)
+        probe['playable'] = playable
+        if not playable:
+            probe['ok'] = False
+            probe['error'] = f'播放接口不可用: {detail}'
+    return probe
 
 
-def probe_sites(urls: list[str], workers: int = PROBE_WORKERS) -> list[dict]:
+def _probe_playback(url: str, album_id: int, episode: int) -> tuple[bool, str]:
+    """探测播放接口是否真的能取到播放地址。
+
+    必须走加密通道：明文 ``GET /api/videos/<id>/play`` 早已废弃、恒返回空，
+    直接用 urlopen 只会得到 404 或空体，会把好域名全判死。
+    """
+    try:
+        from .site import HuangguoClient
+        client = HuangguoClient(url, request_interval=0, timeout=int(PROBE_TIMEOUT))
+        client.play_url(album_id, episode)
+        return True, ''
+    except Exception as error:  # noqa: BLE001 - 任何异常都算播放不可用
+        return False, f'{type(error).__name__}: {str(error)[:80]}'
+
+
+
+def probe_sites(urls: list[str], workers: int = PROBE_WORKERS,
+                sample_episode: tuple[int, int] | None = None) -> list[dict]:
+    """并发探测一组站地址。
+
+    ``sample_episode`` 给出时额外验证播放接口——只探首页会把「能看页面但
+    播不了」的域名误判成可用。
+    """
     if not urls:
         return []
     with ThreadPoolExecutor(max_workers=min(workers, len(urls))) as pool:
-        results = list(pool.map(_probe_site, urls))
+        results = list(pool.map(
+            lambda u: _probe_site(u, sample_episode=sample_episode), urls))
     results.sort(key=lambda item: (not item['ok'], item['elapsed_ms']))
     return results
 
 
 def discover(publish_url: str = PUBLISH_JS_URL,
-             limit: int = MAX_CANDIDATES) -> dict:
+             limit: int = MAX_CANDIDATES,
+             sample_episode: tuple[int, int] | None = None) -> dict:
     """完整跑一次发现：抓发布页 -> 组合候选 -> 探测 -> 排序。
+
+    ``sample_episode`` 给出时，候选域名还要通过播放接口验证才算可用——
+    只看首页会挑中「页面能开、视频播不出」的域名。
 
     任何一步失败都返回 ``ok=False``，调用方必须保留原有配置不动。
     这条约束是硬性的：发布页偶尔返回半截内容，若拿它覆盖配置，容器会在
@@ -241,7 +285,7 @@ def discover(publish_url: str = PUBLISH_JS_URL,
         LOG.warning(result['error'])
         return result
 
-    probes = probe_sites(candidates)
+    probes = probe_sites(candidates, sample_episode=sample_episode)
     alive = [item for item in probes if item['ok']]
     result.update({
         'ok': bool(alive),
