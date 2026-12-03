@@ -33,6 +33,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Extract version
+        id: ver
+        run: |
+          VERSION=$(python -c "import re;print(re.search(r\"__version__ = '([^']+)'\", open('HGXZ/version.py').read()).group(1))")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -40,6 +46,8 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/hgxz
           tags: |
             type=raw,value=latest
+            type=raw,value=${{ steps.ver.outputs.version }}
+            type=raw,value=v${{ steps.ver.outputs.version }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6

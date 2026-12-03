@@ -254,18 +254,46 @@ def probe_sites(urls: list[str], workers: int = PROBE_WORKERS,
 
 def discover(publish_url: str = PUBLISH_JS_URL,
              limit: int = MAX_CANDIDATES,
-             sample_episode: tuple[int, int] | None = None) -> dict:
+             sample_episode: tuple[int, int] | None = None,
+             retry_delay: float = 60.0) -> dict:
     """完整跑一次发现：抓发布页 -> 组合候选 -> 探测 -> 排序。
 
     ``sample_episode`` 给出时，候选域名还要通过播放接口验证才算可用——
     只看首页会挑中「页面能开、视频播不出」的域名。
 
+    候选**全灭**时等 ``retry_delay`` 秒重跑一轮。实测抖动是成片出现的：
+    同一批域名某次 53 秒全灭，几分钟后 6.5 秒 8/8 全通。定时任务里碰上
+    第一轮那种情况就等于白等一天，所以整批失败值得再试一次。
+
     任何一步失败都返回 ``ok=False``，调用方必须保留原有配置不动。
     这条约束是硬性的：发布页偶尔返回半截内容，若拿它覆盖配置，容器会在
     下一次同步时彻底失去可用域名。
     """
+    first = _discover_once(publish_url, limit, sample_episode)
+    if first.get('ok'):
+        return first
+
+    # 只有「候选探到了但全不可用」才值得重试。发布页本身抓不到、
+    # 结构解析失败这些重试一次也没用，直接返回失败。
+    if not first.get('probed'):
+        return first
+
+    LOG.warning('候选域名全部不可用，%.0f 秒后重试一轮', retry_delay)
+    time.sleep(retry_delay)
+    second = _discover_once(publish_url, limit, sample_episode)
+    second['retried'] = True
+    if second.get('ok'):
+        LOG.info('重试后找到可用域名: %s', second['base_url'])
+    else:
+        LOG.error('重试后仍然没有可用域名，保留现有配置')
+    return second
+
+
+def _discover_once(publish_url: str, limit: int,
+                   sample_episode: tuple[int, int] | None) -> dict:
     result = {'ok': False, 'discovered_at': None, 'base_url': '',
-              'backup_urls': [], 'probed': 0, 'alive': 0, 'error': None}
+              'backup_urls': [], 'probed': 0, 'alive': 0, 'error': None,
+              'retried': False}
     try:
         source = _fetch(publish_url)
     except Exception as error:  # noqa: BLE001 - 网络异常种类繁多，统一降级

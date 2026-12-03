@@ -15,6 +15,8 @@ from .log_handler import LogBuffer
 
 LOG = logging.getLogger('HGXZ')
 
+from ..version import __version__
+
 STATIC_DIR = Path(__file__).parent / 'static'
 
 _state_db: StateDB | None = None
@@ -294,6 +296,7 @@ def create_app() -> FastAPI:
             return JSONResponse({'error': 'not ready'}, 503)
         archiver = _archiver_ref[0]
         return {
+            'version': __version__,
             'base_url': archiver.client.base_url,
             'base_urls': archiver.client.base_urls,
             'media_root': str(archiver.root),

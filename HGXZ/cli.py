@@ -21,6 +21,7 @@ from .site import HuangguoClient
 from .state import StateDB
 from .imagehost import ImageHostPool
 from .publisher import PLAYBACK_SAMPLE, fetch_cdn_config
+from .version import __version__
 
 LOG = logging.getLogger('HGXZ')
 
@@ -809,7 +810,10 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog='HGXZ', description='黄果下载')
+    parser = argparse.ArgumentParser(prog='HGXZ', description='黄果下载',
+                                     epilog=f'{__version__}')
+    parser.add_argument('--version', action='version',
+                        version=f'HGXZ {__version__}')
     parser.add_argument('--config', default='/config/config.json')
     parser.add_argument('--metadata-only', action='store_true')
     parser.add_argument('--download-all', action='store_true',

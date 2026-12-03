@@ -228,6 +228,9 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .domain-textarea{resize:vertical;min-height:96px;font-family:ui-monospace,monospace;
   font-size:.76em;line-height:1.5}
 .domain-actions{display:flex;gap:8px;margin-top:4px}
+.version-tag{font-size:.62em;font-weight:500;color:var(--text3);
+  background:rgba(255,255,255,.06);padding:2px 6px;border-radius:4px;
+  margin-left:6px;vertical-align:middle}
 </style>
 </head>
 <body>
@@ -235,7 +238,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 <header>
   <div class="container">
     <div class="brand">
-      <div class="logo">🍊 HGXZ<small>黄果下载</small></div>
+      <div class="logo">🍊 HGXZ<small>黄果下载</small><span class="version-tag" id="app-version"></span></div>
     </div>
     <div class="header-actions">
       <button class="btn btn-ghost" id="btn-scan">📂 扫描已有</button>
@@ -887,6 +890,8 @@ async function loadSettings(){
   const dl = document.getElementById('settings-kv');
   try {
     const s = await api('/api/settings');
+    const tag = document.getElementById('app-version');
+    if (tag && s.version) tag.textContent = 'v' + s.version;
     const rows = [
       ['主站地址', s.base_url],
       ['备用域名', (s.base_urls || []).slice(1).join('、') || '无'],
