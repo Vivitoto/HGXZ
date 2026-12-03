@@ -152,9 +152,15 @@ def refresh(archiver: Archiver, *, dry_run: bool = False,
         poster = album_dir / 'poster.jpg'
         old = _parse_nfo(tvshow)
         needs_poster = not valid_cover(poster)
-        # 简介看起来没问题、也有标签、封面正常，就不必再去抓详情页。
-        if (not force and not _plot_looks_cut(old['plot'])
-                and old['genres'] and not needs_poster):
+        # 提前结束只在「简介够长、标签齐、首播/语言/分级也都有、封面正常」
+        # 时才安全。少判后面这几个字段，早期写出来的 NFO（那时候还不写
+        # premiered/language/mpaa）会永远跳过详情页，元数据补不上。
+        complete = (not _plot_looks_cut(old['plot'])
+                    and old['genres']
+                    and old['premiered']
+                    and old['language']
+                    and old['mpaa'])
+        if not force and complete and not needs_poster:
             stats['ok'] += 1
             continue
 

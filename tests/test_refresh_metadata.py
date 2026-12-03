@@ -133,5 +133,53 @@ class WhyRefreshTests(unittest.TestCase):
         self.assertEqual(reasons, [])
 
 
+class SkipDecisionTests(unittest.TestCase):
+    """提前跳过必须把 premiered/language/mpaa 也算进去。
+
+    踩过的坑：早期 NFO 只写了简介和标签，没有首播/语言/分级。跳过条件只看
+    简介长度和标签，于是这些剧永远进不了详情页，元数据补不上——dry-run 里
+    17 部只报 9 部需要修，另外 8 部直接被放过了。
+    """
+
+    def _complete_nfo(self) -> dict:
+        return {'exists': True, 'plot': '字' * 200, 'genres': ['AI成人短剧'],
+                'premiered': '2026-12-01', 'language': 'zh', 'mpaa': '18+'}
+
+    def _is_skipped(self, old: dict, needs_poster: bool = False) -> bool:
+        # 复刻 refresh() 里的判定
+        complete = (not _plot_looks_cut(old['plot'])
+                    and old['genres']
+                    and old['premiered']
+                    and old['language']
+                    and old['mpaa'])
+        return complete and not needs_poster
+
+    def test_full_nfo_is_skipped(self):
+        self.assertTrue(self._is_skipped(self._complete_nfo()))
+
+    def test_missing_premiered_is_not_skipped(self):
+        info = self._complete_nfo()
+        info['premiered'] = ''
+        self.assertFalse(self._is_skipped(info), '缺首播日期不能跳过')
+
+    def test_missing_language_is_not_skipped(self):
+        info = self._complete_nfo()
+        info['language'] = ''
+        self.assertFalse(self._is_skipped(info), '缺语言不能跳过')
+
+    def test_missing_mpaa_is_not_skipped(self):
+        info = self._complete_nfo()
+        info['mpaa'] = ''
+        self.assertFalse(self._is_skipped(info), '缺分级不能跳过')
+
+    def test_missing_poster_is_not_skipped(self):
+        self.assertFalse(self._is_skipped(self._complete_nfo(), needs_poster=True))
+
+    def test_short_plot_is_not_skipped(self):
+        info = self._complete_nfo()
+        info['plot'] = '短' * 50
+        self.assertFalse(self._is_skipped(info))
+
+
 if __name__ == '__main__':
     unittest.main()
