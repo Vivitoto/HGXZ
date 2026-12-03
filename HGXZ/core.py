@@ -138,7 +138,10 @@ def parse_category_cards(source: str, category: str) -> list[Album]:
                     score = float(score_text.group(0))
                 except ValueError:
                     score = 0.0
+        # 列表卡片只给出签名直链，而签名直链现在恒返回空 body。这里同步算一份
+        # 可下载的 webp 地址，让下游不必再为每张卡片单独抓详情页。
         cover = signed_cover_url(block)
+        webp_cover = webp_cover_url(cover) if cover else ''
         numbers = [int(x) for x in re.findall(r'(?:更新至|全)\s*(\d+)\s*集', episode_label)]
         episode_count = max(numbers, default=1)
         ended = bool(re.search(r'全\s*\d+\s*集|已完结|完结', episode_label))
@@ -147,7 +150,8 @@ def parse_category_cards(source: str, category: str) -> list[Album]:
         year_match = re.search(r'/upload[^/]*/[^/]*/(20\d{2})\d{4}/', cover) or re.search(r'/(20\d{2})\d{4}/', cover)
         year = int(year_match.group(1)) if year_match else 0
         albums.append(Album(album_id, category, title or f'huangguo-{album_id}', plot,
-                            year, tags, episode_count, ended, cover, score))
+                            year, tags, episode_count, ended,
+                            webp_cover or cover, score))
     return albums
 
 

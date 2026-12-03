@@ -23,10 +23,20 @@ import re
 from .cli import Archiver
 from .core import Album, Episode, write_episode_nfo, write_tvshow_nfo
 from .cover import valid_cover, write_cover
+from .publisher import fetch_cdn_config
 
 LOG = logging.getLogger('HGXZ')
 PATTERN = re.compile(r'\[huangguo-(\d+)\]$')
 VIDEO_SUFFIXES = ('.mp4', '.mkv', '.ts')
+
+
+def _sample_cover_path_for(archiver: Archiver, album_id: int) -> str:
+    """给图床探测取一个真实封面路径，失败时返回空串（退化为根路径探测）。"""
+    try:
+        from .core import cover_paths
+        return cover_paths(archiver.client.get_text(f'/video/{album_id}/'))[0]
+    except Exception:  # noqa: BLE001
+        return ''
 
 
 def _parse_nfo(path: Path) -> tuple[str, list[str]]:
@@ -112,13 +122,18 @@ def refresh(archiver: Archiver, *, dry_run: bool = False,
                 continue
         if needs_poster:
             try:
-                if album.cover_url:
-                    write_cover(archiver.client.get_bytes(album.cover_url), poster)
-                else:
-                    url = archiver.client.cover_url(album_id)
-                    if not url:
-                        raise RuntimeError('封面地址为空')
-                    write_cover(archiver.client.get_bytes(url), poster)
+                # 这条链路不经过 scan()，没有任务级锁定的图床主机，所以这里
+                # 单独探一次：整批补齐封面只需要一次探测，比逐张试错便宜。
+                if not archiver.image_hosts.status()['probes']:
+                    archiver.image_hosts.refresh(
+                        fetch_cdn_config(archiver.client),
+                        sample_path=_sample_cover_path_for(archiver, album_id))
+                host = archiver.image_hosts.active
+                url = archiver.client.cover_url(album_id, host) or album.cover_url
+                if not url:
+                    raise RuntimeError('封面地址为空')
+                write_cover(archiver.client.get_bytes(url), poster)
+                archiver.image_hosts.report_success()
                 stats['poster_fixed'] += 1
                 LOG.info('album=%s poster 已补', album_id)
             except Exception as exc:

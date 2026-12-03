@@ -7,6 +7,8 @@ import logging
 import re
 
 from .cover import valid_cover, write_cover
+from .imagehost import ImageHostPool
+from .publisher import fetch_cdn_config
 from .site import HuangguoClient
 
 
@@ -16,6 +18,9 @@ PATTERN = re.compile(r'\[huangguo-(\d+)\]$')
 
 def rebuild(root: Path, client: HuangguoClient) -> dict:
     result = {'checked': 0, 'rebuilt': 0, 'valid': 0, 'failed': 0}
+    # 图床主机整批只探测一次：这里逐张重试同样会踩主机抖动的坑。
+    pool = ImageHostPool()
+    pool.refresh(fetch_cdn_config(client))
     for nfo in sorted(root.rglob('tvshow.nfo')):
         album_dir = nfo.parent
         match = PATTERN.search(album_dir.name)
@@ -28,13 +33,15 @@ def rebuild(root: Path, client: HuangguoClient) -> dict:
             continue
         album_id = int(match.group(1))
         try:
-            url = client.cover_url(album_id)
+            url = client.cover_url(album_id, pool.active)
             if not url:
                 raise RuntimeError('cover endpoint returned empty URL')
             write_cover(client.get_bytes(url), poster)
+            pool.report_success()
             result['rebuilt'] += 1
             LOG.info('rebuilt album=%s dir=%s', album_id, album_dir.name)
         except Exception as exc:
+            pool.report_failure()
             result['failed'] += 1
             LOG.error('failed album=%s dir=%s error=%s', album_id, album_dir.name, exc)
     return result

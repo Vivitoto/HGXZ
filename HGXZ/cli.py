@@ -63,11 +63,15 @@ class Archiver:
         self.state.close()
 
     def refresh_site_urls(self, config_path: Path | None = None,
-                          *, force: bool = False) -> dict:
+                          *, force: bool = False,
+                          current_ok: bool = True) -> dict:
         """跑一次发布页发现，成功后写回 config 并热替换域名。
 
         手动锁定（``site.manual_override``）时默认跳过——用户明确指定过域名，
         自动流程不该覆盖。``force=True`` 用于 WebUI 上「立即发现」按钮。
+
+        ``current_ok=False`` 表示现有域名已经不可用，此时才值得花二十几秒
+        做一轮完整发现；域名还能用时跳过，避免每次同步都白等一轮。
 
         发现失败一律不改动现有配置：发布页偶尔返回半截内容，拿它覆盖配置
         会让容器在下一轮同步时彻底失去可用域名。
@@ -75,6 +79,10 @@ class Archiver:
         site = self.config.setdefault('site', {})
         if site.get('manual_override') and not force:
             return {'skipped': True, 'reason': 'manual_override'}
+        if not current_ok and not force:
+            LOG.info('当前域名不可用，触发自动发现')
+        elif not force:
+            return {'skipped': True, 'reason': 'current_url_healthy'}
 
         from .publisher import PUBLISH_JS_URL, discover
         result = discover(site.get('publish_page') or PUBLISH_JS_URL)
@@ -96,6 +104,19 @@ class Archiver:
                     previous[0], site['base_url'],
                     result.get('alive', 0), result.get('probed', 0))
         return result
+
+    def site_reachable(self) -> bool:
+        """快速判断当前站点域名还能不能用。
+
+        只要求抓到首页有内容——一次请求，几百毫秒。用它决定要不要花二十秒
+        跑完整的发布页发现。
+        """
+        try:
+            html = self.client.get_text('/')
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning('当前站点 %s 不可用: %s', self.client.base_url, exc)
+            return False
+        return len(html) > 1024
 
     def _write_config(self, config_path: Path) -> None:
         """原子写回 config.json。
@@ -683,7 +704,8 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099,
     config_path = Path(args_config_path)
     if config.get('site', {}).get('auto_discover', True):
         try:
-            archiver.refresh_site_urls(config_path)
+            archiver.refresh_site_urls(config_path,
+                                       current_ok=archiver.site_reachable())
         except Exception as exc:  # noqa: BLE001 - 发现失败不该拦住启动
             LOG.warning('启动时站点域名发现失败，沿用配置值: %s', exc)
 
@@ -707,7 +729,11 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099,
                     # 直接扫会用被墙的域名空转一整轮。
                     if archiver.config.get('site', {}).get('auto_discover', True):
                         try:
-                            archiver.refresh_site_urls(Path(args_config_path))
+                            # 先花几百毫秒探一下当前域名；还能用就不做完整发现，
+                            # 否则每天同步前都要空等二十几秒。
+                            archiver.refresh_site_urls(
+                                Path(args_config_path),
+                                current_ok=archiver.site_reachable())
                         except Exception as exc:  # noqa: BLE001
                             LOG.warning('同步前域名发现失败，沿用当前值: %s', exc)
                     # 定时任务只下载订阅中的专辑，未订阅的仅更新元数据，
