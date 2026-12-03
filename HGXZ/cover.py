@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import logging
 import os
 import subprocess
 import tempfile
+
+LOG = logging.getLogger('HGXZ')
 
 # Values encoded by the site's public browser crypto worker.
 _MEDIA_KEY = bytes(int(x) for x in "102_53_100_57_54_53_100_102_55_53_51_51_54_50_55_48".split('_'))
@@ -56,8 +59,38 @@ def decrypt_cover(ciphertext: bytes) -> bytes:
     return plain
 
 
+def _transcode_to_jpeg(data: bytes, quality: int = 2) -> bytes:
+    """把非 JPEG 图片转成 JPEG。
+
+    图床给的是 WebP，而媒体库的封面固定叫 ``poster.jpg``——扩展名和真实
+    内容对不上，遇到按扩展名硬判的解码器就会认不出来。统一转一遍最稳，
+    顺带丢掉 AES NoPadding 留在尾部的填充字节。
+
+    转码失败时退回原始数据：封面能显示比格式纯正重要，不能让一张图因为
+    ffmpeg 抽风就整张丢掉。
+    """
+    if image_kind(data) == 'jpeg':
+        return data
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / 'source.bin'
+        dst = Path(td) / 'out.jpg'
+        src.write_bytes(data)
+        proc = subprocess.run(
+            ['ffmpeg', '-y', '-v', 'error', '-i', str(src),
+             '-q:v', str(quality), str(dst)],
+            capture_output=True, text=True)
+        if proc.returncode or not dst.is_file():
+            LOG.warning('封面转码失败，保留原始格式: %s', proc.stderr.strip()[:200])
+            return data
+        converted = dst.read_bytes()
+    if not converted.startswith(b'\xff\xd8\xff'):
+        LOG.warning('封面转码结果不是 JPEG，保留原始格式')
+        return data
+    return converted
+
+
 def write_decrypted_cover(ciphertext: bytes, destination: Path) -> str:
-    plain = decrypt_cover(ciphertext)
+    plain = _transcode_to_jpeg(decrypt_cover(ciphertext))
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(destination.suffix + '.part')
     partial.write_bytes(plain)
@@ -72,6 +105,7 @@ def write_cover(data: bytes, destination: Path) -> str:
         plain = data
     else:
         plain = decrypt_cover(data)
+    plain = _transcode_to_jpeg(plain)
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(destination.suffix + '.part')
     partial.write_bytes(plain)

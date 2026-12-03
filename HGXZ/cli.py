@@ -25,6 +25,25 @@ from .publisher import fetch_cdn_config
 LOG = logging.getLogger('HGXZ')
 
 
+def _is_permanent_failure(error: Exception) -> bool:
+    """判断一次下载失败是否值得重试。
+
+    原来的实现是拿 ``'404'`` / ``'403'`` 这类裸数字做子串匹配，结果
+    「加密接口请求失败 (HTTP 404)」这种**临时**故障也被判成永久失败，
+    直接放弃整集不重试——实测同一个域名紧接着连续 5 次都能成功。
+
+    现在只认明确的业务语义：剧集被下架、播放地址为空这类重试多少次都
+    不会变的情况。网络层、加密层的 4xx 一律当作可重试。
+    """
+    message = str(error).lower()
+    permanent_markers = (
+        'empty video_url', 'play endpoint failed',
+        '已下架', '下架', '不存在',
+        'no such episode', 'episode not found',
+    )
+    return any(marker in message for marker in permanent_markers)
+
+
 class Archiver:
     MAX_CATEGORY_PAGES = 100
     # 站点封面接口 TLS 抖动是常态，实测单次成功率仅 75%。
@@ -487,11 +506,7 @@ class Archiver:
                     break
                 except Exception as exc:
                     last = exc
-                    err_msg = str(exc).lower()
-                    is_permanent = any(k in err_msg for k in (
-                        'empty video_url', 'play endpoint failed', 'not found', '404', '403',
-                        '不存在', '已下架', '下架'
-                    ))
+                    is_permanent = _is_permanent_failure(exc)
                     LOG.warning('album=%s ep=%s attempt=%s failed=%s',
                                 album.id, number, attempt, exc)
                     if is_permanent:

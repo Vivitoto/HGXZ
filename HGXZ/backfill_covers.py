@@ -1,7 +1,7 @@
 """给已发现但缺封面的专辑补抓海报。
 
-封面直链就写在分类列表页的卡片里，所以整站扫一遍列表页
-（几十页）就能拿到全部封面地址，比逐部抓详情页快一个数量级。
+封面地址现在只能从「站点图床配置 + 卡片上的相对路径」拼出来：签名直链
+一律返回空 body，拿它下载等于白跑。所以这里先锁一次图床，再逐部补。
 
 用法：
     python -m HGXZ.backfill_covers            # 补齐缺的
@@ -16,6 +16,7 @@ import logging
 
 from .cli import Archiver
 from .core import scan_category_pages
+from .publisher import fetch_cdn_config
 
 LOG = logging.getLogger('HGXZ')
 
@@ -26,8 +27,10 @@ def backfill(archiver: Archiver, *, dry_run: bool = False,
     cover_dir = archiver.cover_cache
     cover_dir.mkdir(parents=True, exist_ok=True)
 
-    # 先从列表页把所有封面直链收集起来，一次扫完。
+    # 先从列表页把所有封面地址收集起来，一次扫完。
+    # 卡片解析时已经把签名直链换算成可下载的 webp 地址。
     wanted: dict[int, str] = {}
+    sample = ''
     for category in archiver.config['site']['categories']:
         try:
             cards = scan_category_pages(
@@ -40,6 +43,13 @@ def backfill(archiver: Archiver, *, dry_run: bool = False,
         for card in cards:
             if card.cover_url:
                 wanted[card.id] = card.cover_url
+                if not sample:
+                    sample = card.cover_url
+
+    if not wanted:
+        LOG.error('没有从列表页拿到任何封面地址，退出')
+        return {'albums': 0, 'cached': 0, 'missing': 0, 'queued': 0,
+                'saved': 0, 'failed': 0}
 
     total = state_album_count(state)
     have = {int(p.stem) for p in cover_dir.glob('*.jpg')}
@@ -55,15 +65,26 @@ def backfill(archiver: Archiver, *, dry_run: bool = False,
     if dry_run:
         return stats
 
+    # 整批补封面只需要锁一次图床，逐张探测会拖很久。
+    host = archiver.image_hosts.active
+    if not archiver.image_hosts.status()['probes']:
+        archiver.image_hosts.refresh(fetch_cdn_config(archiver.client),
+                                     sample_path=sample)
+        host = archiver.image_hosts.active
+    LOG.info('使用图床 %s', host)
+
     from .cover import write_cover
     for index, album_id in enumerate(missing, 1):
         url = wanted[album_id]
+        destination = cover_dir / f'{album_id}.jpg'
         try:
-            write_cover(archiver.client.get_bytes(url), cover_dir / f'{album_id}.jpg')
+            write_cover(archiver.client.get_bytes(url), destination)
+            archiver.image_hosts.report_success()
             stats['saved'] += 1
             if index % 25 == 0:
                 LOG.info('已补 %d/%d', index, len(missing))
         except Exception as exc:
+            archiver.image_hosts.report_failure()
             stats['failed'] += 1
             LOG.warning('album=%s cover failed: %s', album_id, exc)
     return stats

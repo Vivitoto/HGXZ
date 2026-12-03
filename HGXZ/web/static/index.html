@@ -338,7 +338,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
         <div class="card-title">🌐 站点域名</div>
         <div class="card-actions">
           <button class="btn btn-ghost btn-sm" id="btn-domain-test">测试全部</button>
-          <button class="btn btn-ghost btn-sm" id="btn-domain-discover">立即发现</button>
+          <button class="btn btn-ghost btn-sm" id="btn-domain-discover">立即同步发布页域名</button>
         </div>
       </div>
       <div class="card-body">
@@ -612,7 +612,11 @@ async function loadAlbums(){
   try {
     const data = await api('/api/albums?' + params.toString());
     albumCache = data;
-    document.getElementById('album-count').textContent = `共 ${data.length} 部专辑`;
+    // 计数行由 loadCounts() 统一渲染（含各状态数量），这里只做兜底：
+    // 计数接口失败时才退回简单的条数文本。
+    if (!albumCounts){
+      document.getElementById('album-count').textContent = `共 ${data.length} 部专辑`;
+    }
     if (!data.length) {
       list.innerHTML = '<div class="empty"><span class="big">🔍</span>没有符合条件的专辑</div>';
       return;
@@ -917,10 +921,10 @@ async function loadDomains(){
       status.innerHTML = '<span class="domain-flag auto">🔄 自动跟随发布页</span>';
     }
     if (disc.running){
-      status.innerHTML += ' <span class="domain-flag auto">发现进行中…</span>';
+      status.innerHTML += ' <span class="domain-flag auto">同步中…</span>';
     } else if (disc.last_run){
       const r = disc.last_result || {};
-      const okText = r.ok ? `发现 ${r.alive}/${r.probed} 可用` : `发现失败：${esc(r.error || '')}`;
+      const okText = r.ok ? `同步到 ${r.alive}/${r.probed} 个可用` : `同步失败：${esc(r.error || '')}`;
       status.innerHTML += ` <span class="domain-flag">上次 ${esc(disc.last_run)} · ${okText}</span>`;
     }
     kv.innerHTML = `
@@ -986,14 +990,20 @@ async function testDomains(){
 }
 
 async function discoverDomains(){
+  const btn = document.getElementById('btn-domain-discover');
+  const old = btn ? btn.textContent : '';
+  if (btn){ btn.disabled = true; btn.textContent = '同步中…'; }
   try {
     await api('/api/site/domains/discover', { method: 'POST' });
-    toast('已开始从发布页发现域名', 'ok');
+    toast('已开始从发布页同步域名', 'ok');
     setTimeout(loadDomains, 1500);
     setTimeout(loadDomains, 6000);
     setTimeout(loadDomains, 15000);
+    setTimeout(loadDomains, 26000);
   } catch(e) {
     toast('触发失败：' + e.message, 'error');
+  } finally {
+    setTimeout(() => { if (btn){ btn.disabled = false; btn.textContent = old || '立即同步发布页域名'; } }, 28000);
   }
 }
 

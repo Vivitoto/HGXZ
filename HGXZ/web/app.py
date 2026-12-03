@@ -391,11 +391,11 @@ def create_app() -> FastAPI:
 
     @app.post('/api/site/domains/discover')
     async def discover_domains():
-        """手动触发一次发布页发现。"""
+        """手动触发一次发布页域名同步：抓发布页 → 探测 → 落库。"""
         if not _archiver_ref:
             return JSONResponse({'error': 'not ready'}, 503)
         if _discovery_status.get('running'):
-            return JSONResponse({'error': '发现正在进行中'}, 409)
+            return JSONResponse({'error': '域名同步正在进行中'}, 409)
         archiver = _archiver_ref[0]
 
         def work():
